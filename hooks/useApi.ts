@@ -4,15 +4,14 @@ import { blizzardAPI } from '@/lib/blizzard-api';
 import { CacheManager } from '@/lib/database';
 import { useRegionStore, useRealmStore } from '@/store';
 import { getAuctionUnitPrice, makePriceSnapshot } from '@/lib/market-data';
+import type { ItemMarketSummary, SummarizedMarket } from '@/lib/auction-trim';
 import type { 
   ConnectedRealm, 
-  AuctionHouse, 
   Item, 
   ItemMedia, 
   Recipe,
   SearchResponse,
   PriceSnapshot,
-  Auction,
   WowTokenPrice
 } from '@/types';
 
@@ -127,6 +126,11 @@ export function useRealmDetails(realmId: number) {
 }
 
 // Auctions
+//
+// Both auction routes now return pre-aggregated per-item summaries instead of
+// raw listings (see lib/auction-trim.ts). The commodities payload used to be
+// ~355,938 listings / ~33 MB per region; every consumer only grouped by item id
+// and computed min/median/mean, so that work moved to the server.
 export function useAuctionData(realmId: number) {
   const { selectedRegion } = useRegionStore();
   return useQuery({
@@ -134,7 +138,7 @@ export function useAuctionData(realmId: number) {
     queryFn: async () => {
       const response = await fetch(`/api/blizzard/auctions/${realmId}?region=${selectedRegion}`);
       if (!response.ok) throw new Error('Failed to fetch auctions');
-      return response.json() as Promise<AuctionHouse>;
+      return response.json() as Promise<SummarizedMarket>;
     },
     enabled: !!realmId,
     staleTime: 5 * 60 * 1000, // 5 minutes
@@ -150,13 +154,25 @@ export function useCommoditiesData(enabled = true) {
     queryFn: async () => {
       const response = await fetch(`/api/blizzard/commodities?region=${selectedRegion}`);
       if (!response.ok) throw new Error('Failed to fetch commodities');
-      return response.json() as Promise<{ auctions: Array<{ item: { id: number }; quantity: number; unit_price: number }> }>;
+      return response.json() as Promise<SummarizedMarket>;
     },
     staleTime: 5 * 60 * 1000,
     refetchInterval: 5 * 60 * 1000,
     refetchOnWindowFocus: true,
     enabled,
   });
+}
+
+/** Indexes a market summary by item id for O(1) lookup. */
+export function useItemPriceIndex(data: SummarizedMarket | undefined) {
+  return useMemo(() => {
+    const map = new Map<number, ItemMarketSummary>();
+    for (const summary of data?.summaries ?? []) {
+      // First entry wins so commodities keep precedence when both are merged.
+      if (!map.has(summary.id)) map.set(summary.id, summary);
+    }
+    return map;
+  }, [data]);
 }
 
 export function useWowTokenPrice() {
@@ -235,18 +251,24 @@ export function useItemSearch(query: string, page: number = 1) {
 
 export function useInfiniteItemSearch(query: string) {
   const { selectedRegion } = useRegionStore();
+  const trimmed = query.trim();
   return useInfiniteQuery({
-    queryKey: [...queryKeys.itemSearch(query, 1), 'infinite', selectedRegion],
-    queryFn: async ({ pageParam }) => {
-      const response = await fetch(`/api/blizzard/items/search?q=${encodeURIComponent(query)}&page=${pageParam}&region=${selectedRegion}`);
+    queryKey: [...queryKeys.itemSearch(trimmed, 1), 'infinite', selectedRegion],
+    queryFn: async ({ pageParam, signal }) => {
+      const response = await fetch(
+        `/api/blizzard/items/search?q=${encodeURIComponent(trimmed)}&page=${pageParam}&region=${selectedRegion}`,
+        { signal }
+      );
       if (!response.ok) throw new Error('Failed to search items');
       return response.json() as Promise<SearchResponse<ItemSearchResultItem>>;
     },
     initialPageParam: 1,
+    // `pageCount` is now derived from the ranked result pool the server built,
+    // so this reflects what the user can actually page through.
     getNextPageParam: (lastPage) =>
-      lastPage.page < lastPage.pageCount ? lastPage.page + 1 : undefined,
-    enabled: !!query && query.length >= 2,
-    staleTime: 60 * 60 * 1000,
+      lastPage.results.length > 0 && lastPage.page < lastPage.pageCount ? lastPage.page + 1 : undefined,
+    enabled: trimmed.length >= 2,
+    staleTime: 10 * 60 * 1000,
   });
 }
 
@@ -278,10 +300,12 @@ export function usePriceHistory(itemId: number, realmId: number, limit?: number)
       }
     },
     enabled: !!itemId && !!realmId,
-    staleTime: 60 * 1000, // 1 minute
+    // Deliberately short. This reads a local IndexedDB store that the market
+    // collector writes to continuously, so a long staleTime just means a chart
+    // that stays empty long after its data exists.
+    staleTime: 5 * 1000,
   });
 }
-
 // Item Prices from Auction House (uses cached auction data)
 export function useItemPrices(itemId: number) {
   const { selectedRegion } = useRegionStore();
@@ -303,23 +327,35 @@ export function useItemPrices(itemId: number) {
   // Derive prices directly from the latest auction query data. A nested
   // useQuery here used to keep a separate 5-minute cache, so a refreshed
   // auction response could leave Min Price showing an older listing.
-  const prices = useMemo(() => {
-    const realmAuctions = selectedRealmId && auctionHouse
-      ? auctionHouse.auctions.filter((auction) => auction.item.id === itemId)
-      : [];
-    const commodityAuctions = commodities?.auctions
-      ? commodities.auctions.filter((auction) => auction.item.id === itemId)
-      : [];
+  //
+  // Both sources now arrive pre-aggregated per item, so this is a map lookup
+  // instead of a filter over hundreds of thousands of listings.
+  const prices = useMemo<ItemPrices | null>(() => {
+    const fromSummary = (summary: ItemMarketSummary | undefined): ItemPrices | null => {
+      if (!summary || !Number.isFinite(summary.minPrice) || summary.minPrice <= 0) return null;
+      return {
+        minPrice: summary.minPrice,
+        maxPrice: summary.maxPrice,
+        medianPrice: summary.medianPrice,
+        avgPrice: summary.avgPrice,
+        marketPrice: summary.marketPrice,
+        totalListings: summary.totalListings,
+        totalQuantity: summary.totalQuantity,
+        source: selectedRealmId ? 'realm' : 'commodities',
+      };
+    };
 
     // Prefer commodities when available (trade goods are region-wide).
-    if (commodityAuctions.length > 0) {
-      return calculateItemPrices(commodityAuctions, 'commodities');
-    }
-    if (realmAuctions.length > 0) {
-      return calculateItemPrices(realmAuctions, 'realm');
-    }
-    return null;
-  }, [auctionHouse, commodities, itemId, selectedRealmId]);    return {
+    const commodity = commodities?.summaries?.find((entry) => entry.id === itemId);
+    if (commodity) return fromSummary(commodity);
+
+    const realm = selectedRealmId
+      ? auctionHouse?.summaries?.find((entry) => entry.id === itemId)
+      : undefined;
+    return fromSummary(realm);
+  }, [auctionHouse, commodities, itemId, selectedRealmId]);
+
+  return {
     data: prices,
     isLoading: auctionsLoading || commoditiesLoading,
     error: auctionsError || commoditiesError || null,

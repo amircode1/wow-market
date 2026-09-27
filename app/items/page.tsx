@@ -1,22 +1,24 @@
 'use client';
 
 import * as React from 'react';
-import { Search, Filter, Star, BarChart3, TrendingUp, TrendingDown } from 'lucide-react';
+import { Filter, Star } from 'lucide-react';
 import Image from 'next/image';
 import Link from 'next/link';
-import { useSearchParams } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { ItemSearchBox } from '@/components/items/ItemSearchBox';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
 import { DashboardHeader } from '@/components/layout/DashboardHeader';
 import { DashboardCenter } from '@/components/layout/DashboardCenter';
 import { Suspense } from 'react';
 import { useInfiniteItemSearch, useItemPrices, useAuctionData, useCommoditiesData } from '@/hooks/useApi';
+import { useDebouncedValue } from '@/hooks/useItemSearch';
+import { highlightMatch } from '@/lib/highlight';
 import { useWatchlist } from '@/lib/storage';
 import { useRealmStore, useRegionStore } from '@/store';
-import { cn, formatGold, getQualityColor } from '@/lib/utils';
+import { cn, getQualityColor } from '@/lib/utils';
 import { GoldAmount } from '@/components/ui/GoldAmount';
 
 type QualityFilter = 'ALL' | 'POOR' | 'COMMON' | 'UNCOMMON' | 'RARE' | 'EPIC' | 'LEGENDARY';
@@ -32,15 +34,37 @@ export default function ItemsPage() {
 }
 
 function ItemsPageContent() {
-  const [searchQuery, setSearchQuery] = React.useState('');
-  const [debouncedQuery, setDebouncedQuery] = React.useState('');
-  const [quality, setQuality] = React.useState<QualityFilter>('ALL');
-  const [selectedItemId, setSelectedItemId] = React.useState<number | null>(null);
-  const { watchlist, addToWatchlist, removeFromWatchlist, isInWatchlist } = useWatchlist();
   const searchParams = useSearchParams();
+  const router = useRouter();
   const { selectedRegion } = useRegionStore();
   const { selectedRealmByRegion } = useRealmStore();
   const selectedRealmId = selectedRealmByRegion[selectedRegion] ?? null;
+
+  /**
+   * The URL is the single source of truth for the *committed* query.
+   *
+   * An earlier version kept a separate `debouncedQuery` state and synced it
+   * both ways with the URL. On mount that raced: the seed effect set the query
+   * from `?search=`, while the sync effect simultaneously saw an empty state
+   * and pushed `/items`, wiping the user's query before it ever ran a search.
+   * Deriving the committed value from `searchParams` removes the loop entirely.
+   */
+  const committedQuery = (searchParams.get('search') || '').trim();
+
+  // Only the text box needs local state; it re-seeds from the URL on navigation.
+  const [inputValue, setInputValue] = React.useState(committedQuery);
+  const lastSeededQuery = React.useRef(committedQuery);
+
+  React.useEffect(() => {
+    if (committedQuery !== lastSeededQuery.current) {
+      lastSeededQuery.current = committedQuery;
+      setInputValue(committedQuery);
+    }
+  }, [committedQuery]);
+
+  const [quality, setQuality] = React.useState<QualityFilter>('ALL');
+  const [selectedItemId, setSelectedItemId] = React.useState<number | null>(null);
+  const { watchlist, addToWatchlist, removeFromWatchlist, isInWatchlist } = useWatchlist();
   const {
     data: searchPages,
     isLoading,
@@ -48,29 +72,29 @@ function ItemsPageContent() {
     hasNextPage,
     fetchNextPage,
     error,
-  } = useInfiniteItemSearch(debouncedQuery);
+  } = useInfiniteItemSearch(committedQuery);
   const { data: auctionHouse } = useAuctionData(selectedRealmId || 0);
   const { data: commodities } = useCommoditiesData();
 
-  React.useEffect(() => {
-    const initial = (searchParams.get('search') || '').trim();
-    if (initial) {
-      setSearchQuery(initial);
-      setDebouncedQuery(initial);
-    }
-  }, [searchParams]);
+  // Straight debounce. The old `endsWith(' ')` guard silently swallowed the
+  // update whenever the timer happened to fire on a trailing space, which made
+  // pasted multi-word queries never search.
+  const debouncedInput = useDebouncedValue(inputValue, 300);
 
   React.useEffect(() => {
-    const timer = setTimeout(() => {
-      if (searchQuery.endsWith(' ')) return;
-      setDebouncedQuery(searchQuery.trim());
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [searchQuery]);
+    const trimmed = debouncedInput.trim();
+    if (trimmed === committedQuery) return;
+    lastSeededQuery.current = trimmed;
+    const url = trimmed ? `/items?search=${encodeURIComponent(trimmed)}` : '/items';
+    router.replace(url, { scroll: false });
+  }, [debouncedInput, committedQuery, router]);
 
-  const handleSearch = (e: React.FormEvent) => {
-    e.preventDefault();
-    setDebouncedQuery(searchQuery.trim());
+  const handleSearch = (query: string) => {
+    setInputValue(query);
+    const trimmed = query.trim();
+    lastSeededQuery.current = trimmed;
+    const url = trimmed ? `/items?search=${encodeURIComponent(trimmed)}` : '/items';
+    if (trimmed !== committedQuery) router.replace(url, { scroll: false });
   };
 
   const handleWatchlistToggle = (itemId: number) => {
@@ -87,26 +111,25 @@ function ItemsPageContent() {
     }
   };
 
+  const listedItemIds = React.useMemo(() => new Set([
+    // Both sources are per-item summaries, so the id list is the whole payload.
+    ...(auctionHouse?.summaries ?? []).map((summary) => summary.id),
+    ...(commodities?.summaries ?? []).map((summary) => summary.id),
+  ]), [auctionHouse?.summaries, commodities?.summaries]);
+
   const filteredResults = React.useMemo(() => {
     const allResults = searchPages?.pages.flatMap((page) => page.results) ?? [];
     const uniqueResults = [...new Map(allResults.map((item) => [item.id, item])).values()];
     if (!uniqueResults.length) return [];
-    const qualityResults = quality === 'ALL'
+    // Preserve the server's relevance order exactly. Previously a "listed
+    // items first" boolean sort re-ordered every result, so the best textual
+    // match could end up buried; listed status is now shown as a badge.
+    return quality === 'ALL'
       ? uniqueResults
       : uniqueResults.filter((item) => item.quality?.name === quality);
-    const listedItemIds = new Set([
-      ...(auctionHouse?.auctions ?? []).map((auction) => auction.item.id),
-      ...(commodities?.auctions ?? []).map((auction) => auction.item.id),
-    ]);
+  }, [searchPages?.pages, quality]);
 
-    return [...qualityResults].sort((a, b) => {
-      const aListed = listedItemIds.has(a.id) ? 1 : 0;
-      const bListed = listedItemIds.has(b.id) ? 1 : 0;
-      return bListed - aListed;
-    });
-  }, [auctionHouse?.auctions, commodities?.auctions, searchPages?.pages, quality]);
-
-  const searchPageCount = searchPages?.pages[0]?.pageCount ?? 0;
+  const resultCount = searchPages?.pages[0]?.resultCount ?? filteredResults.length;
 
   const loadMoreRef = React.useRef<HTMLDivElement>(null);
   React.useEffect(() => {
@@ -132,18 +155,15 @@ function ItemsPageContent() {
           title="Item Browser"
           description="Search, filter, and inspect auction house items"
           actions={
-            <form onSubmit={handleSearch} className="flex gap-2">
-              <div className="relative hidden sm:block">
-                <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-text-secondary" />
-                <Input
-                  type="text"
-                  placeholder="Search items..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  className="pl-10 w-64 h-9"
-                />
-              </div>
-            </form>
+            <div className="w-full sm:w-64">
+              <ItemSearchBox
+                value={inputValue}
+                onValueChange={setInputValue}
+                onSubmit={handleSearch}
+                placeholder="Search items..."
+                inputClassName="h-9"
+              />
+            </div>
           }
         />
       }
@@ -269,15 +289,18 @@ function ItemsPageContent() {
         <div className="space-y-6">
           <div className="flex items-center justify-between">
             <div className="text-sm text-text-secondary">
-              {filteredResults.length > 0
-                ? `Showing ${filteredResults.length} items`
-                : debouncedQuery
-                  ? 'No matching items'
-                  : 'Enter a search query to begin'}
+              {inputValue.trim().length === 1
+                ? 'Type at least 2 characters to search'
+                : filteredResults.length > 0
+                  ? `Showing ${filteredResults.length} of ${resultCount} items`
+                  : committedQuery
+                    ? 'No matching items'
+                    : 'Enter a search query to begin'}
             </div>
             {searchPages && (
               <div className="text-sm text-text-secondary">
-                {filteredResults.length} results{searchPageCount > 1 ? ` • ${searchPages.pages.length} pages loaded` : ''}
+                {searchPages.pages.length > 1 ? `${searchPages.pages.length} pages loaded` : null}
+                {isFetchingNextPage ? ' • loading more' : null}
               </div>
             )}
           </div>
@@ -318,9 +341,18 @@ function ItemsPageContent() {
                 >
                   <Image src={item.iconUrl || `https://render.worldofwarcraft.com/us/icons/56/${item.id}.jpg`} alt="" width={40} height={40} className="rounded" unoptimized />
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-sm font-medium" style={{ color: getQualityColor(item.quality?.name || 'COMMON') }}>{item.name || 'Unknown Item'}</div>
-                    <div className="truncate text-xs text-text-secondary">{item.item_class?.name || 'Unknown'} • {item.item_subclass?.name || 'Unknown'} • Stack {item.max_count || 1}</div>
+                    <div className="truncate text-sm font-medium" style={{ color: getQualityColor(item.quality?.name || 'COMMON') }}>
+                      {highlightMatch(item.name || 'Unknown Item', committedQuery)}
+                    </div>
+                    <div className="truncate text-xs text-text-secondary">
+                      {item.item_class?.name || 'Unknown'} • {item.item_subclass?.name || 'Unknown'} • Stack {item.max_count || 1}
+                    </div>
                   </div>
+                  {listedItemIds.has(item.id) && (
+                    <Badge variant="outline" className="hidden shrink-0 border-success/40 text-success md:inline-flex">
+                      Listed
+                    </Badge>
+                  )}
                   <div className="hidden shrink-0 sm:block"><ItemMiniPrice itemId={item.id} /></div>
                   <Button variant="ghost" size="icon-sm" onClick={(e) => { e.stopPropagation(); handleWatchlistToggle(item.id); }} className={cn('shrink-0', isInWatchlist(item.id) && 'text-warning')}>
                     <Star className={cn('h-4 w-4', isInWatchlist(item.id) && 'fill-current')} />
@@ -335,10 +367,10 @@ function ItemsPageContent() {
                 <CardContent className="pt-10 text-center">
                   <div className="text-6xl mb-4">🔍</div>
                   <h3 className="text-xl font-semibold mb-2">
-                    {debouncedQuery ? 'No Items Found' : 'Start Searching'}
+                    {committedQuery ? 'No Items Found' : 'Start Searching'}
                   </h3>
                   <p className="text-text-secondary mb-6">
-                    {debouncedQuery
+                    {committedQuery
                       ? 'Try another item name or remove a filter.'
                       : 'Search for an item to see market results and details.'}
                   </p>

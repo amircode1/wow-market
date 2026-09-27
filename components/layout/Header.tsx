@@ -1,22 +1,45 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { usePathname, useRouter } from 'next/navigation';
-import { Search, Menu, X, Moon, Sun, Monitor } from 'lucide-react';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
+import { Menu, X, Moon, Sun, Monitor } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
+import { ItemSearchBox } from '@/components/items/ItemSearchBox';
 import { useTheme } from '@/components/providers/ThemeProvider';
 import { RegionSelector } from './RegionSelector';
 import { RealmSelector } from './RealmSelector';
 import { cn } from '@/lib/utils';
+import { Suspense } from 'react';
+
+function HeaderSearch({ onNavigate }: { onNavigate?: () => void }) {
+  const searchParams = useSearchParams();
+  const [query, setQuery] = useState(() => searchParams.get('search') || '');
+
+  // Keep the box in sync when the URL changes underneath us (e.g. the user
+  // navigates back/forward, or picks a suggestion on the results page).
+  useEffect(() => {
+    setQuery(searchParams.get('search') || '');
+  }, [searchParams]);
+
+  return (
+    <ItemSearchBox
+      value={query}
+      onValueChange={setQuery}
+      onSubmit={(next) => {
+        onNavigate?.();
+      }}
+      placeholder="Search items... ( / )"
+      className="w-full"
+      inputClassName="h-9"
+    />
+  );
+}
 
 export function Header() {
   const [isMenuOpen, setIsMenuOpen] = useState(false);
-  const [searchQuery, setSearchQuery] = useState('');
   const { theme, setTheme } = useTheme();
   const pathname = usePathname();
-  const router = useRouter();
 
   const navigation = [
     { name: 'Home', href: '/' },
@@ -24,13 +47,6 @@ export function Header() {
     { name: 'Watchlist', href: '/watchlist' },
     { name: 'Realms', href: '/realms' },
   ];
-
-  const handleSearch = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (searchQuery.trim()) {
-      router.push(`/items?search=${encodeURIComponent(searchQuery.trim())}`);
-    }
-  };
 
   const toggleTheme = () => {
     if (theme === 'dark') {
@@ -97,19 +113,12 @@ export function Header() {
               <RealmSelector />
             </div>
 
-            {/* Search */}
-            <form onSubmit={handleSearch} className="hidden sm:block">
-              <div className="relative">
-                <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-text-secondary" />
-                <Input
-                  type="text"
-                  placeholder="Search items..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  className="pl-10 w-64"
-                />
-              </div>
-            </form>
+            {/* Search — desktop */}
+            <div className="hidden sm:block w-64">
+              <Suspense fallback={<div className="h-9 w-full rounded-md border border-input" />}>
+                <HeaderSearch />
+              </Suspense>
+            </div>
 
             {/* Theme Toggle */}
             <Button
@@ -170,18 +179,11 @@ export function Header() {
               </div>
               
               {/* Mobile Search */}
-              <form onSubmit={handleSearch} className="pt-4">
-                <div className="relative">
-                  <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-text-secondary" />
-                  <Input
-                    type="text"
-                    placeholder="Search items..."
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    className="pl-10"
-                  />
-                </div>
-              </form>
+              <div className="pt-4">
+                <Suspense fallback={<div className="h-9 w-full rounded-md border border-input" />}>
+                  <HeaderSearch onNavigate={() => setIsMenuOpen(false)} />
+                </Suspense>
+              </div>
             </nav>
           </div>
         )}

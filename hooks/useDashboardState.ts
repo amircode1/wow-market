@@ -1,58 +1,63 @@
 import { useDashboardData } from './useDashboardData';
-import { useDashboardStore, useChartStore, useUIStore, useSettingsStore, useRealmStore, useRegionStore } from '@/store';
+import { useDashboardStore, useChartStore, useUIStore, useRealmStore, useRegionStore } from '@/store';
 
 /**
  * Unified dashboard state hook
  * Combines all dashboard stores + data fetching into a single subscribed state
+ *
+ * Every store is read through a **narrow selector**. Subscribing to a whole
+ * zustand store re-rendered this hook — and therefore the entire dashboard —
+ * whenever *any* field in it changed, including fields the dashboard never
+ * reads. Pushing a toast notification or loading the realm list were both
+ * enough to re-render the whole page.
  */
 export function useDashboardState() {
   // Data
   const dashboardData = useDashboardData();
 
-  // Stores
-  const dashboardState = useDashboardStore();
-  const chartState = useChartStore();
-  const uiState = useUIStore();
-  const settingsState = useSettingsStore();
-  const realmState = useRealmStore();
-  const regionState = useRegionStore();
+  // Stores — only the fields the dashboard actually consumes.
+  const selectedItemForPanel = useDashboardStore((state) => state.selectedItemForPanel);
+  const setSelectedItemForPanel = useDashboardStore((state) => state.setSelectedItemForPanel);
+  const refreshRate = useDashboardStore((state) => state.refreshRate);
+  const setRefreshRate = useDashboardStore((state) => state.setRefreshRate);
+  const alertsEnabled = useDashboardStore((state) => state.alertsEnabled);
+  const setAlertsEnabled = useDashboardStore((state) => state.setAlertsEnabled);
+
+  const selectedTimeframe = useChartStore((state) => state.selectedTimeframe);
+  const setTimeframe = useChartStore((state) => state.setTimeframe);
+
+  const sidebarOpen = useUIStore((state) => state.sidebarOpen);
+  const setSidebarOpen = useUIStore((state) => state.setSidebarOpen);
+
+  const selectedRegion = useRegionStore((state) => state.selectedRegion);
+  const setRegion = useRegionStore((state) => state.setRegion);
+  const selectedRealmByRegion = useRealmStore((state) => state.selectedRealmByRegion);
+  const setSelectedRealm = useRealmStore((state) => state.setSelectedRealm);
 
   return {
     // Data
     ...dashboardData,
 
     // Dashboard
-    selectedItemForPanel: dashboardState.selectedItemForPanel,
-    setSelectedItemForPanel: dashboardState.setSelectedItemForPanel,
-    refreshRate: dashboardState.refreshRate,
-    setRefreshRate: dashboardState.setRefreshRate,
-    alertsEnabled: dashboardState.alertsEnabled,
-    setAlertsEnabled: dashboardState.setAlertsEnabled,
+    selectedItemForPanel,
+    setSelectedItemForPanel,
+    refreshRate,
+    setRefreshRate,
+    alertsEnabled,
+    setAlertsEnabled,
 
     // Chart
-    selectedTimeframe: chartState.selectedTimeframe,
-    selectedChartType: chartState.selectedChartType,
-    selectedIndicators: chartState.selectedIndicators,
-    setTimeframe: chartState.setTimeframe,
-    setChartType: chartState.setChartType,
-    setIndicators: chartState.setIndicators,
-    toggleIndicator: chartState.toggleIndicator,
+    selectedTimeframe,
+    setTimeframe,
 
     // UI
-    sidebarOpen: uiState.sidebarOpen,
-    setSidebarOpen: uiState.setSidebarOpen,
-    notifications: uiState.notifications,
-    addNotification: uiState.addNotification,
-    removeNotification: uiState.removeNotification,
-
-    // Settings
-    settings: settingsState.settings,
-    updateSetting: settingsState.updateSetting,
+    sidebarOpen,
+    setSidebarOpen,
 
     // Region & Realm
-    selectedRegion: regionState.selectedRegion,
-    setRegion: regionState.setRegion,
-    selectedRealmByRegion: realmState.selectedRealmByRegion,
-    setSelectedRealm: realmState.setSelectedRealm,
+    selectedRegion,
+    setRegion,
+    selectedRealmByRegion,
+    setSelectedRealm,
   };
 }

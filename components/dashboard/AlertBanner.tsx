@@ -2,7 +2,7 @@
 
 import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { cn } from '@/lib/utils';
 
 export type AlertType = 'info' | 'success' | 'warning' | 'error';
@@ -19,6 +19,9 @@ interface AlertBannerProps {
   alerts?: Alert[];
   onDismiss?: (id: string) => void;
 }
+
+/** Stable default so the memo boundary is not defeated by a fresh `[]`. */
+const NO_ALERTS: Alert[] = [];
 
 const alertConfig = {
   info: {
@@ -48,10 +51,15 @@ const alertConfig = {
 };
 
 /**
- * Alert banner for server status, maintenance, market events
+ * Alert banner for server status, maintenance, market events.
+ *
+ * Memoized because the caller rebuilds the `alerts` array on every render; a
+ * stable array identity is required for this to actually skip rendering.
  */
-export function AlertBanner({ alerts = [], onDismiss }: AlertBannerProps) {
-  const [dismissed, setDismissed] = useState<Set<string>>(new Set());
+export const AlertBanner = memo(function AlertBanner({ alerts = NO_ALERTS, onDismiss }: AlertBannerProps) {
+  // Lazily initialised: `useState(new Set())` allocates a new Set on every
+  // render and discards it, which is wasted work and a lint smell.
+  const [dismissed, setDismissed] = useState<Set<string>>(() => new Set());
 
   const handleDismiss = (id: string) => {
     setDismissed((prev) => new Set([...prev, id]));
@@ -100,4 +108,4 @@ export function AlertBanner({ alerts = [], onDismiss }: AlertBannerProps) {
       })}
     </div>
   );
-}
+});

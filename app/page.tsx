@@ -1,12 +1,10 @@
 'use client';
 
 import * as React from 'react';
-import { useRouter } from 'next/navigation';
-import { BarChart3, Search } from 'lucide-react';
-import { formatGold } from '@/lib/utils';
+import { BarChart3 } from 'lucide-react';
 import { DashboardPriceChart } from '@/components/dashboard/DashboardPriceChart';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
+import { ItemSearchBox } from '@/components/items/ItemSearchBox';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
 import { DashboardHeader } from '@/components/layout/DashboardHeader';
 import { DashboardCenter } from '@/components/layout/DashboardCenter';
@@ -14,41 +12,66 @@ import { StatCard } from '@/components/dashboard/StatCard';
 import { ChartWidget } from '@/components/dashboard/ChartWidget';
 import { TopMoversCard } from '@/components/dashboard/TopMoversCard';
 import { TrendingWidget } from '@/components/dashboard/TrendingWidget';
-import { AlertBanner } from '@/components/dashboard/AlertBanner';
+import { AlertBanner, type Alert } from '@/components/dashboard/AlertBanner';
 import { useDashboardState } from '@/hooks/useDashboardState';
 import { useItemDetails, useItemPrices } from '@/hooks/useApi';
 import { ItemDetailPanel } from '@/components/dashboard/ItemDetailPanel';
 import { GoldAmount } from '@/components/ui/GoldAmount';
 
+/**
+ * Hoisted so the memoized children below see identical props on every render.
+ *
+ * Defining these elements inside the component handed `StatCard`,
+ * `TopMoversCard` and `AlertBanner` brand-new props each time, which defeated
+ * their `React.memo` and re-rendered the whole dashboard on every price tick.
+ */
+const STAT_ICON = <BarChart3 className="h-4 w-4" />;
+const GAINERS_FOOTER = (
+  <Button variant="outline" className="w-full" asChild>
+    <a href="/items?filter=gainers">View All Gainers</a>
+  </Button>
+);
+const LOSERS_FOOTER = (
+  <Button variant="outline" className="w-full" asChild>
+    <a href="/items?filter=losers">View All Losers</a>
+  </Button>
+);
+
+const REALM_REQUIRED_ALERT: Alert[] = [
+  {
+    id: 'realm-required',
+    type: 'warning',
+    title: 'Select a realm',
+    message: 'Choose a realm to load live auction house data.',
+    dismissible: false,
+  },
+];
+
+const MARKET_ERROR_ALERT: Alert[] = [
+  {
+    id: 'market-error',
+    type: 'error',
+    title: 'Market data unavailable',
+    message: '',
+    dismissible: false,
+  },
+];
+
+const NO_ALERTS: Alert[] = [];
+
 export default function HomePage() {
   const [searchQuery, setSearchQuery] = React.useState('');
-  const router = useRouter();
   const dashboard = useDashboardState();
 
-  const handleSearch = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (searchQuery.trim()) {
-      router.push(`/items?search=${encodeURIComponent(searchQuery.trim())}`);
+  const alerts = React.useMemo(() => {
+    if (!dashboard.selectedRealmByRegion[dashboard.selectedRegion]) {
+      return REALM_REQUIRED_ALERT;
     }
-  };
-
-  const alerts = !dashboard.selectedRealmByRegion[dashboard.selectedRegion]
-    ? [{
-        id: 'realm-required',
-        type: 'warning' as const,
-        title: 'Select a realm',
-        message: 'Choose a realm to load live auction house data.',
-        dismissible: false,
-      }]
-    : dashboard.error
-    ? [{
-        id: 'market-error',
-        type: 'error' as const,
-        title: 'Market data unavailable',
-        message: dashboard.error,
-        dismissible: false,
-      }]
-    : [];
+    if (dashboard.error) {
+      return MARKET_ERROR_ALERT.map((alert) => ({ ...alert, message: dashboard.error! }));
+    }
+    return NO_ALERTS;
+  }, [dashboard.selectedRealmByRegion, dashboard.selectedRegion, dashboard.error]);
 
   return (
     <DashboardLayout
@@ -57,18 +80,14 @@ export default function HomePage() {
           title="Market Overview"
           description="Real-time auction house data and market analytics"
           actions={
-            <form onSubmit={handleSearch} className="flex gap-2">
-              <div className="relative hidden sm:block">
-                <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-text-secondary" />
-                <Input
-                  type="text"
-                  placeholder="Quick search..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  className="pl-10 w-48 h-9"
-                />
-              </div>
-            </form>
+            <div className="w-full sm:w-64">
+              <ItemSearchBox
+                value={searchQuery}
+                onValueChange={setSearchQuery}
+                placeholder="Quick search..."
+                inputClassName="h-9"
+              />
+            </div>
           }
         />
       }
@@ -128,27 +147,28 @@ export default function HomePage() {
             <h2 className="text-lg font-semibold mb-4">Market Statistics</h2>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
               <StatCard
-                icon={<BarChart3 className="h-4 w-4" />}
+                icon={STAT_ICON}
                 title="Total Items"
                 value={dashboard.stats?.totalItems.toLocaleString() ?? '—'}
                 subtitle="Items tracked"
               />
               <StatCard
-                icon={<BarChart3 className="h-4 w-4" />}
+                icon={STAT_ICON}
                 title="Active Auctions"
                 value={dashboard.stats?.totalAuctions.toLocaleString() ?? '—'}
                 subtitle="Current listings"
               />
               <StatCard
-                icon={<BarChart3 className="h-4 w-4" />}
-                title="Market Value"                value={dashboard.stats?.marketValue != null
+                icon={STAT_ICON}
+                title="Market Value"
+                value={dashboard.stats?.marketValue != null
                   ? <GoldAmount copper={dashboard.stats.marketValue} />
                     : '—'
                 }
                 subtitle="Total value"
               />
               <StatCard
-                icon={<BarChart3 className="h-4 w-4" />}
+                icon={STAT_ICON}
                 title="Active Sellers"
                 value={dashboard.stats?.activeSellers != null ? dashboard.stats.activeSellers.toLocaleString() : '—'}
                 subtitle="Seller data unavailable from API"
@@ -177,14 +197,9 @@ export default function HomePage() {
                 type="gainers"
                 items={dashboard.topGainers}
                 isLoading={dashboard.isLoading}
-                footer={
-                  <Button variant="outline" className="w-full" asChild>
-                    <a href="/items?filter=gainers">View All Gainers</a>
-                  </Button>
-                }
+                footer={GAINERS_FOOTER}
               />
-            </div>
-          </div>
+            </div>          </div>
 
           {/* Top Losers & Trending */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -193,11 +208,7 @@ export default function HomePage() {
               type="losers"
               items={dashboard.topLosers}
               isLoading={dashboard.isLoading}
-              footer={
-                <Button variant="outline" className="w-full" asChild>
-                  <a href="/items?filter=losers">View All Losers</a>
-                </Button>
-              }
+              footer={LOSERS_FOOTER}
             />
 
             <TrendingWidget

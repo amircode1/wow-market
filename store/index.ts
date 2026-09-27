@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { devtools, persist } from 'zustand/middleware';
 import type { Realm, UserSettings, Theme } from '@/types';
 import type { BlizzardRegion } from '@/config/blizzard';
+import { normalizeTimeframe, type TimeframeValue } from '@/lib/timeframes';
 
 // Realm Store
 interface RealmState {
@@ -233,9 +234,10 @@ export const useSearchStore = create<SearchState>()(
 
 // Chart State Store
 interface ChartState {
-  selectedTimeframe: string;
+  selectedTimeframe: TimeframeValue;
   selectedChartType: string;
   selectedIndicators: string[];
+  /** Normalises on set so a stale persisted value can't break the selector. */
   setTimeframe: (timeframe: string) => void;
   setChartType: (type: string) => void;
   setIndicators: (indicators: string[]) => void;
@@ -248,7 +250,7 @@ export const useChartStore = create<ChartState>()(
       selectedTimeframe: '1d',
       selectedChartType: 'candlestick',
       selectedIndicators: ['sma-7', 'sma-25'],
-      setTimeframe: (timeframe) => set({ selectedTimeframe: timeframe }),
+      setTimeframe: (timeframe) => set({ selectedTimeframe: normalizeTimeframe(timeframe) }),
       setChartType: (type) => set({ selectedChartType: type }),
       setIndicators: (indicators) => set({ selectedIndicators: indicators }),
       toggleIndicator: (indicator) => set((state) => {

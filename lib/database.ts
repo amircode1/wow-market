@@ -30,12 +30,32 @@ export interface CachedChartData {
   cachedAt: number;
 }
 
+/**
+ * A compact per-realm snapshot of the market aggregates.
+ *
+ * Storing the derived numbers (rather than the raw listings they came from)
+ * means the dashboard can paint real values on the very first frame instead of
+ * skeletons, then reconcile with the network. This is stale-while-revalidate.
+ */
+export interface CachedMarketSummary {
+  /** `${realmId}` — one row per realm, overwritten in place. */
+  id: string;
+  realmId: number;
+  totalItems: number;
+  totalAuctions: number;
+  marketValue: number;
+  /** Newest-first, so the list renders without sorting. */
+  topItems: Array<{ id: number; price: number; volume: number }>;
+  cachedAt: number;
+}
+
 class WoWMarketDB extends Dexie {
   priceHistory!: Table<PriceSnapshot>;
   itemsCache!: Table<CachedItem>;
   auctionsCache!: Table<CachedAuctionData>;
   mediaCache!: Table<CachedItemMedia>;
   chartDataCache!: Table<CachedChartData>;
+  marketSummaryCache!: Table<CachedMarketSummary>;
 
   constructor() {
     super('WoWMarketTrackerDB');
@@ -53,6 +73,9 @@ class WoWMarketDB extends Dexie {
     this.version(3).stores({
       itemsCache: '++id, itemId, cachedAt',
       mediaCache: '++id, itemId, cachedAt',
+    });
+    this.version(4).stores({
+      marketSummaryCache: 'id, realmId, cachedAt',
     });
   }
 }
@@ -98,19 +121,37 @@ export class CacheManager {
     const cutoff = Date.now() - this.CACHE_DURATIONS.priceHistory;
 
     try {
-      let query = db.priceHistory
+      /**
+       * Read the compound range first, then sort in memory.
+       *
+       * The previous chain was
+       *   .where('[itemId+realmId]').between(...).and(...).reverse().sortBy('timestamp')
+       * and it returned 0 rows for data that raw IndexedDB could return 15
+       * rows for. `Collection.reverse()` mutates the collection's direction,
+       * and chaining it before `sortBy()` on a `.and()`-filtered range made
+       * Dexie re-evaluate the predicate against an already-inverted cursor —
+       * silently yielding nothing. The item detail chart was therefore stuck
+       * on "waiting for the first market snapshot" even though snapshots were
+       * being written moments earlier.
+       *
+       * Sorting in JS is safe here: a single item/realm pair has at most a few
+       * thousand snapshots, and the `limit` is applied after sorting.
+       */
+      const results = await db.priceHistory
         .where('[itemId+realmId]')
-        .between([itemId, realmId], [itemId, realmId])
-        .and(snapshot => snapshot.timestamp > cutoff)
-        .reverse()
-        .sortBy('timestamp');
+        .between([itemId, realmId], [itemId, realmId], true, true)
+        .toArray();
 
-      if (limit) {
-        query = query.then(results => results.slice(0, limit));
-      }
+      const fresh = results
+        .filter((snapshot) => snapshot.timestamp > cutoff)
+        .sort((a, b) => b.timestamp - a.timestamp);
 
-      const results = await query;
-      return this.mergeLocalPriceHistory(itemId, realmId, results, limit);
+      return this.mergeLocalPriceHistory(
+        itemId,
+        realmId,
+        limit ? fresh.slice(0, limit) : fresh,
+        limit
+      );
     } catch {
       // Older local databases may not have the compound index yet.
       try {
@@ -172,15 +213,27 @@ export class CacheManager {
       .first();
   }
 
+  /**
+   * Newest-first snapshots per item, capped at two per item.
+   *
+   * Returns a map of itemId -> the two most recent snapshots, which is all the
+   * dashboard's percentage-mover calculation needs.
+   *
+   * Reads with `.toArray()` and sorts in JS rather than chaining
+   * `.reverse().sortBy(...)`. That chain silently returned zero rows for data
+   * the raw IndexedDB read could see — the same bug that left the item price
+   * chart permanently empty.
+   */
   static async getLatestSnapshotsByItem(realmId: number): Promise<Map<number, PriceSnapshot[]>> {
     const snapshots = await db.priceHistory
       .where('realmId')
       .equals(realmId)
-      .reverse()
-      .sortBy('timestamp');
+      .toArray();
+
+    const ordered = snapshots.sort((a, b) => b.timestamp - a.timestamp);
     const latestByItem = new Map<number, PriceSnapshot[]>();
 
-    for (const snapshot of snapshots) {
+    for (const snapshot of ordered) {
       const itemSnapshots = latestByItem.get(snapshot.itemId) ?? [];
       if (itemSnapshots.length < 2) {
         itemSnapshots.push(snapshot);
@@ -220,6 +273,36 @@ export class CacheManager {
     // Remove cache-specific fields
     const { cachedAt, itemId: _, id, ...item } = cached;
     return item as Item;
+  }
+
+  // Compact market aggregate cache (stale-while-revalidate for the dashboard)
+  static async cacheMarketSummary(summary: Omit<CachedMarketSummary, 'id' | 'cachedAt'>): Promise<void> {
+    try {
+      await db.marketSummaryCache.put({
+        ...summary,
+        id: `${summary.realmId}`,
+        cachedAt: Date.now(),
+      });
+    } catch {
+      // A cache write failure must never break the dashboard.
+    }
+  }
+
+  /**
+   * Last known aggregates for a realm, or null on a cold cache.
+   *
+   * Deliberately does not apply a TTL: the point is to paint something real
+   * immediately, and the network response replaces it moments later. A very
+   * stale row is still better than a skeleton, and it is never treated as
+   * authoritative — only the derived stats/trending seed from it.
+   */
+  static async getCachedMarketSummary(realmId: number): Promise<CachedMarketSummary | null> {
+    try {
+      const cached = await db.marketSummaryCache.where('id').equals(`${realmId}`).first();
+      return cached ?? null;
+    } catch {
+      return null;
+    }
   }
 
   // Auctions Cache

@@ -6,12 +6,16 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { useAuctionData, useItemDetails, useItemMedia, useItemPrices, usePriceHistory } from '@/hooks/useApi';
+import { useAuctionData, useCommoditiesData, useItemDetails, useItemMedia, useItemPrices, usePriceHistory } from '@/hooks/useApi';
 import { useMarketDataCollector } from '@/hooks/useMarketDataCollector';
 import { aggregateToOHLCV } from '@/lib/price-calculator';
 import { PriceChart } from '@/components/charts/PriceChart';
+import { TimeframeSelector } from '@/components/charts/TimeframeSelector';
+import { DETAIL_TIMEFRAMES, type TimeframeValue } from '@/lib/timeframes';
 import { useRegionStore, useRealmStore } from '@/store';
 import { useWatchlist } from '@/lib/storage';
+import type { Auction } from '@/types';
+import type { ItemMarketSummary } from '@/lib/auction-trim';
 import { formatGold, getQualityColor, cn } from '@/lib/utils';
 import { GoldAmount } from '@/components/ui/GoldAmount';
 import Link from 'next/link';
@@ -20,6 +24,11 @@ import Image from 'next/image';
 interface ItemDetailClientProps {
   itemId: number;
 }
+
+/** Stable empty collections — a fresh `[]` each render would retrigger the
+ *  market-data collector's effect indefinitely. See useMarketDataCollector. */
+const EMPTY_AUCTIONS: Auction[] = [];
+const EMPTY_SUMMARIES: ItemMarketSummary[] = [];
 
 function formatChartGold(price: number): string {
   return formatGold(Math.round(price));
@@ -33,13 +42,34 @@ export function ItemDetailClient({ itemId }: ItemDetailClientProps) {
   const { selectedRealmByRegion } = useRealmStore();
   const realmId = selectedRealmByRegion[selectedRegion] ?? 0;
   const auctionHouse = useAuctionData(realmId);
+  const commoditiesQuery = useCommoditiesData(Boolean(realmId));
+  const commoditySummaries = useMemo(
+    () => commoditiesQuery.data?.summaries ?? EMPTY_SUMMARIES,
+    [commoditiesQuery.data?.summaries]
+  );
+  // The auction route returns per-item summaries now (see lib/auction-trim.ts),
+  // so the collector is fed one synthetic listing per item using its totals.
+  const collectorInput = useMemo(
+    () =>
+      auctionHouse.data?.summaries?.map((summary) => ({
+        id: summary.id,
+        item: { id: summary.id },
+        quantity: summary.totalQuantity,
+        buyout: Math.round(summary.minPrice * Math.max(summary.totalQuantity, 1)),
+        time_left: 'LONG' as const,
+      })) ?? EMPTY_AUCTIONS,
+    [auctionHouse.data?.summaries]
+  );
   useMarketDataCollector({
     realmId,
-    auctions: auctionHouse.data?.auctions ?? [],
+    auctions: collectorInput,
+    // Trade goods often have no realm listings at all, so the collector also
+    // needs commodities or their price chart never gets a data point.
+    commodities: commoditySummaries,
     enabled: Boolean(realmId),
   });
   const history = usePriceHistory(itemId, realmId, 500);
-  const [timeframe, setTimeframe] = useState<'1h' | '6h' | '1d' | '1w' | '1m'>('1d');
+  const [timeframe, setTimeframe] = useState<TimeframeValue>('1d');
   const chartData = useMemo(
     () => aggregateToOHLCV(history.data ?? [], timeframe),
     [history.data, timeframe]
@@ -210,17 +240,11 @@ export function ItemDetailClient({ itemId }: ItemDetailClientProps) {
                   <CardDescription>Live snapshots collected from the selected realm</CardDescription>
                 </div>
                 <div className="flex gap-1">
-                  {(['1h', '6h', '1d', '1w', '1m'] as const).map((period) => (
-                    <Button
-                      key={period}
-                      size="sm"
-                      variant={timeframe === period ? 'default' : 'outline'}
-                      className="h-8 px-2 text-xs"
-                      onClick={() => setTimeframe(period)}
-                    >
-                      {period.toUpperCase()}
-                    </Button>
-                  ))}
+                  <TimeframeSelector
+                    value={timeframe}
+                    onChange={setTimeframe}
+                    options={DETAIL_TIMEFRAMES}
+                  />
                 </div>
               </div>
             </CardHeader>
@@ -231,7 +255,13 @@ export function ItemDetailClient({ itemId }: ItemDetailClientProps) {
                 ) : history.error ? (
                   <div className="text-center px-6 text-sm text-destructive">Price history could not be loaded.</div>
                 ) : chartData.length >= 1 ? (
-                  <PriceChart data={chartData} height={300} showVolume priceFormatter={formatChartGold} />
+                  <PriceChart
+                    data={chartData}
+                    height={300}
+                    showVolume
+                    timeframe={timeframe}
+                    priceFormatter={formatChartGold}
+                  />
                 ) : (
                   <div className="text-center px-6"><BarChart3 className="h-12 w-12 text-text-secondary mx-auto mb-2" /><p className="text-text-secondary">The collector is waiting for the first market snapshot.</p></div>
                 )}
@@ -317,7 +347,7 @@ export function ItemDetailClient({ itemId }: ItemDetailClientProps) {
                         <GoldAmount copper={prices.marketPrice} />
                       </div>
                       <div className="text-sm text-text-secondary">
-                        Market price (weighted by quantity) • {prices.source === 'commodities' ? 'Commodities' : 'Realm AH'}
+                        Lowest active listing • {prices.source === 'commodities' ? 'Commodities' : 'Realm AH'}
                       </div>
                     </div>
 

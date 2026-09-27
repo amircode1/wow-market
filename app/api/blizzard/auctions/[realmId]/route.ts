@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getBlizzardAPI } from '@/lib/blizzard-api-helper';
+import { summarizeAuctionHouse } from '@/lib/auction-trim';
 
 export async function GET(
   request: NextRequest,
@@ -17,7 +18,10 @@ export async function GET(
     }
 
     const api = getBlizzardAPI(request);
-    const data = await api.getAuctions(realmId);
+    // Aggregated server-side per item (see lib/auction-trim.ts). Upstream embeds
+    // a full item object per listing and the client only reads item.id + prices.
+    const raw = await api.getAuctions(realmId);
+    const data = summarizeAuctionHouse(raw);
 
     return NextResponse.json(data, {
       headers: {

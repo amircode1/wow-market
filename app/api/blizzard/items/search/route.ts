@@ -1,227 +1,222 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getBlizzardAPI } from '@/lib/blizzard-api-helper';
+import {
+  MIN_QUERY_LENGTH,
+  mapWithConcurrency,
+  rankByRelevance,
+  tokenize,
+} from '@/lib/search-ranking';
+import type { Item } from '@/types';
+import { itemNameIndex, itemNameIndexReady } from '@/lib/item-name-index';
+
+/** Upstream pages pulled per search to build the ranking pool. */
+const UPSTREAM_PAGES = 3;
+/** Blizzard returns this many per page; total hydration budget per query. */
+const UPSTREAM_PAGE_SIZE = 20;
+const MAX_HYDRATE = 60;
+/** Client-facing results per page. */
+const DEFAULT_PAGE_SIZE = 12;
+const MAX_PAGE_SIZE = 50;
+
+const DETAIL_CONCURRENCY = 8;
+const MEDIA_CONCURRENCY = 4;
+
+interface SearchResultItem extends Item {
+  iconUrl?: string | null;
+}
+
+/**
+ * In-process cache of the *ranked* candidate pool per region+query.
+ *
+ * Pagination is served by slicing this pool, so page 2 is a pure array slice
+ * instead of another round of Blizzard calls. This is what makes infinite
+ * scroll report a correct `pageCount` — the previous implementation copied
+ * Blizzard's page count while only ever returning 12 locally-ranked items.
+ */
+const poolCache = new Map<string, { items: SearchResultItem[]; expires: number }>();
+const POOL_TTL_MS = 10 * 60 * 1000;
+const POOL_MAX_ENTRIES = 50;
+
+function poolKey(region: string, query: string): string {
+  return `${region}|${query.toLowerCase()}`;
+}
+
+function readPool(region: string, query: string): SearchResultItem[] | null {
+  const key = poolKey(region, query);
+  const entry = poolCache.get(key);
+  if (!entry) return null;
+  if (entry.expires <= Date.now()) {
+    poolCache.delete(key);
+    return null;
+  }
+  return entry.items;
+}
+
+function writePool(region: string, query: string, items: SearchResultItem[]): void {
+  // Never cache an empty result. A query can legitimately come back empty
+  // because the learned name index is still cold, and caching that would pin
+  // "no results" for the full TTL — the next identical query would short-circuit
+  // to the cached void even after the index had learned the names. Empty
+  // responses are cheap to recompute and upstream results are CDN-cached anyway.
+  if (items.length === 0) return;
+
+  if (poolCache.size >= POOL_MAX_ENTRIES) {
+    // Map preserves insertion order, so the first key is the oldest entry.
+    const oldest = poolCache.keys().next();
+    if (!oldest.done) poolCache.delete(oldest.value);
+  }
+  poolCache.set(poolKey(region, query), { items, expires: Date.now() + POOL_TTL_MS });
+}
+
+/** Normalises `?page=` so `?page=abc` or `?page=-3` can never reach Blizzard. */
+function parsePositiveInt(value: string | null, fallback: number, max: number): number {
+  const parsed = Number.parseInt(value ?? '', 10);
+  if (!Number.isInteger(parsed) || parsed < 1) return fallback;
+  return Math.min(parsed, max);
+}
+
+function extractIds(results: unknown[]): number[] {
+  const ids: number[] = [];
+  for (const result of results) {
+    const candidate = result as Record<string, any>;
+    const raw = candidate?.data?.id ?? candidate?.id ?? candidate?.data?.key?.id ?? candidate?.key?.id;
+    const id = typeof raw === 'number' ? raw : Number(raw);
+    if (Number.isInteger(id) && id > 0 && !ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
 
 export async function GET(request: NextRequest) {
-  try {
-    const { searchParams } = new URL(request.url);
-    const query = (searchParams.get('q') || '').trim();
-    const page = parseInt(searchParams.get('page') || '1');
+  const { searchParams } = new URL(request.url);
+  const query = (searchParams.get('q') || '').trim();
+  const region = searchParams.get('region') || 'us';
+  const pageSize = parsePositiveInt(searchParams.get('limit'), DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE);
 
-    if (!query || query.length < 2) {
-      return NextResponse.json(
-        { error: 'Query must be at least 2 characters' },
-        { status: 400 }
-      );
-    }
+  if (query.length < MIN_QUERY_LENGTH) {
+    return NextResponse.json(
+      { error: `Query must be at least ${MIN_QUERY_LENGTH} characters`, query, page: 1, pageCount: 0, results: [] },
+      { status: 400 }
+    );
+  }
+
+  try {
+    // Ensure previously learned names are loaded before we consult the index,
+    // otherwise the first request after a restart would report no prefix hits.
+    await itemNameIndexReady;
 
     const api = getBlizzardAPI(request);
-    const raw = await api.searchItems(query, page);
-    const searchTokens = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const cached = readPool(region, query);
+    let servedFromIndex = false;
+    let rankedPool = cached;
 
-    // Blizzard search API returns lightweight objects – we need full item details
-    let rawResults = (raw as any).results ?? [];
-    if (searchTokens.length > 1 && page === 1) {
-      // Blizzard's name filter can miss exact multi-word names. Search the
-      // most specific token across the first few pages, then rank locally.
-      const broadQuery = [...searchTokens].sort((a, b) => b.length - a.length)[0];
-      const broadPages = await Promise.all(
-        [1, 2, 3].map((resultPage) => api.searchItems(broadQuery, resultPage))
-      );
-      rawResults = [...rawResults, ...broadPages.flatMap((result) => (result as any).results ?? [])];
-    }
-    const ids: number[] = rawResults
-      .map((r: any) => r.data?.id ?? r.id ?? r.data?.key?.id ?? r.key?.id)
-      .map((id: unknown) => typeof id === 'number' ? id : Number(id))
-      .filter((id: number) => Number.isInteger(id) && id > 0)
-      .filter((id: number, index: number, all: number[]) => all.indexOf(id) === index);
+    if (!rankedPool) {
+      const tokens = tokenize(query);
 
-    // Limit concurrency to avoid rate limiting / slowdowns
-    const idsToFetch = ids.slice(0, 50);
-    const concurrency = 8;
-    const items: Array<unknown | null> = new Array(idsToFetch.length).fill(null);
-    let idx = 0;
+      // Blizzard's name filter only matches complete words, so a partially
+      // typed query ("obsid") returns nothing upstream. When the learned index
+      // recognises the prefix we answer from it and skip the upstream call
+      // entirely; a cold index simply falls through to the normal path.
+      const indexHits = tokens.length === 1 ? itemNameIndex.findByPrefix(query) : [];
+      const fromIndex =
+        indexHits.length > 0
+          ? rankByRelevance<SearchResultItem>(indexHits as unknown as SearchResultItem[], query, {
+              requireAllTokens: true,
+              requirePlausible: false,
+            })
+          : [];
 
-    async function worker() {
-      while (idx < idsToFetch.length) {
-        const currentIndex = idx++;
-        const current = idsToFetch[currentIndex];
-        try {
-          const item = await api.getItemDetails(current);
-          items[currentIndex] = item;
-        } catch {
-          items[currentIndex] = null;
-        }
-      }
-    }
+      if (fromIndex.length > 0) {
+        rankedPool = fromIndex;
+        servedFromIndex = true;
+      } else {
+        // For multi-token queries we also sweep the longest token, because
+        // Blizzard's filter misses reordered or partially-typed word order.
+        const upstreamQueries =
+          tokens.length > 1 ? [query, [...tokens].sort((a, b) => b.length - a.length)[0]] : [query];
+        const perQuery = Math.max(1, Math.ceil(UPSTREAM_PAGES / upstreamQueries.length));
 
-    await Promise.all(Array.from({ length: Math.min(concurrency, idsToFetch.length) }, () => worker()));
-
-    const fetchedItems = items.filter((i): i is NonNullable<typeof i> => i !== null) as any[];
-
-    // Fuzzy rank results by query relevance (tolerates typos & word order)
-    const q = query.toLowerCase().trim();
-    const tokens = searchTokens;
-
-    const normalize = (s: string) =>
-      s
-        .toLowerCase()
-        .replace(/['’]/g, '')
-        .replace(/[^a-z0-9\s]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-
-    const levenshtein = (a: string, b: string, max: number) => {
-      // Bounded Levenshtein: returns max+1 if distance > max
-      if (a === b) return 0;
-      if (!a.length) return b.length <= max ? b.length : max + 1;
-      if (!b.length) return a.length <= max ? a.length : max + 1;
-      if (Math.abs(a.length - b.length) > max) return max + 1;
-
-      const v0 = new Array(b.length + 1).fill(0);
-      const v1 = new Array(b.length + 1).fill(0);
-      for (let j = 0; j <= b.length; j++) v0[j] = j;
-
-      for (let i = 0; i < a.length; i++) {
-        v1[0] = i + 1;
-        let rowMin = v1[0];
-        for (let j = 0; j < b.length; j++) {
-          const cost = a[i] === b[j] ? 0 : 1;
-          v1[j + 1] = Math.min(
-            v1[j] + 1,
-            v0[j + 1] + 1,
-            v0[j] + cost
+        const collected = await mapWithConcurrency(upstreamQueries, 2, async (upstreamQuery) => {
+          const pages = await mapWithConcurrency(
+            Array.from({ length: perQuery }, (_, index) => index + 1),
+            2,
+            (resultPage) => api.searchItems(upstreamQuery, resultPage, UPSTREAM_PAGE_SIZE)
           );
-          rowMin = Math.min(rowMin, v1[j + 1]);
-        }
-        if (rowMin > max) return max + 1;
-        for (let j = 0; j <= b.length; j++) v0[j] = v1[j];
-      }
-      const d = v1[b.length];
-      return d <= max ? d : max + 1;
-    };
+          return pages.flatMap((page) => (page as { results?: unknown[] })?.results ?? []);
+        });
 
-    const fuzzyScore = (nameRaw: string) => {
-      const name = normalize(nameRaw);
-      const qn = normalize(q);
-      if (!name || !qn) return 1e9;
+        const idsToHydrate = extractIds(collected.flat()).slice(0, MAX_HYDRATE);
 
-      // Lower is better
-      let score = 1000;
-
-      if (name === qn) score -= 800;
-      if (name.startsWith(qn)) score -= 500;
-      if (name.includes(qn)) score -= 250;
-
-      // Token presence / proximity
-      if (tokens.length) {
-        let missing = 0;
-        let tokenDistSum = 0;
-        const words = name.split(' ');
-        for (const tRaw of tokens) {
-          const t = normalize(tRaw);
-          if (!t) continue;
-          if (name.includes(t)) {
-            score -= 60;
-            continue;
+        const hydrated = await mapWithConcurrency(idsToHydrate, DETAIL_CONCURRENCY, async (id) => {
+          try {
+            return await api.getItemDetails(id);
+          } catch {
+            return null;
           }
-          // closest word edit distance (bounded)
-          let best = 4; // max+1 where max=3
-          for (const w of words) {
-            const d = levenshtein(t, w, 3);
-            if (d < best) best = d;
-            if (best === 0) break;
-          }
-          if (best <= 3) {
-            score -= (40 - best * 10); // 0=>40, 1=>30, 2=>20, 3=>10
-            tokenDistSum += best;
-          } else {
-            missing++;
-          }
-        }
-        score += missing * 120;
-        score += tokenDistSum * 10;
+        });
+
+        const detailPool = hydrated.filter((item): item is Item => Boolean(item));
+        // Remember every name we see so later partial queries can be answered
+        // from the local index instead of a doomed upstream call.
+        itemNameIndex.learn(detailPool);
+
+        // The cache holds the *full* ranked pool, not just one page's worth —
+        // otherwise page 2 would be empty for every query.
+        rankedPool = rankByRelevance<SearchResultItem>(detailPool, query, {
+          requireAllTokens: true,
+          requirePlausible: true,
+        });
       }
 
-      // Whole-string typo tolerance (bounded)
-      const dWhole = levenshtein(qn, name, 6);
-      if (dWhole <= 6) score += dWhole * 10;
-
-      // Prefer shorter names when tied
-      score += Math.min(name.length, 80) / 10;
-      return score;
-    };
-
-    const ranked = fetchedItems
-      .filter((it) => typeof it?.name === 'string')
-      .map((it) => ({ it, s: fuzzyScore(it.name) }))
-      .sort((a, b) => a.s - b.s)
-      .map((x) => x.it);
-
-    const matchesAllQueryTokens = (nameRaw: string) => {
-      const words = normalize(nameRaw).split(' ').filter(Boolean);
-      return tokens.every((token) =>
-        words.some((word) => word.includes(normalize(token)) || levenshtein(normalize(token), word, 2) <= 2)
-      );
-    };
-
-    // A multi-word search must keep every query word. This prevents
-    // "Obsidium Bar" from returning unrelated "Obsidium Ore" results.
-    const strictMatches = ranked.filter((item) => matchesAllQueryTokens(item.name));
-    const filteredItems = tokens.length > 1 ? strictMatches : ranked;
-
-    // Attach iconUrl via media endpoint (avoids broken itemId-based icon URLs)
-const top = filteredItems.slice(0, 12);
-  const mediaConcurrency = 3;
-    const withIcons: any[] = new Array(top.length);
-    let mIdx = 0;
-
-    async function mediaWorker() {
-      while (mIdx < top.length) {
-        const i = mIdx++;
-        const item = top[i];
-        try {
-          const media = await api.getItemMedia(item.id);
-          const iconUrl =
-            media?.assets?.find((a: any) => a?.key === 'icon')?.value ??
-            media?.assets?.[0]?.value ??
-            null;
-          withIcons[i] = { ...item, iconUrl };
-        } catch {
-          withIcons[i] = { ...item, iconUrl: null };
-        }
-      }
+      writePool(region, query, rankedPool);
     }
 
-    await Promise.all(Array.from({ length: Math.min(mediaConcurrency, top.length) }, () => mediaWorker()));
+    const total = rankedPool.length;
+    const page = parsePositiveInt(searchParams.get('page'), 1, Number.MAX_SAFE_INTEGER);
+    const start = (page - 1) * pageSize;
+    const slice = rankedPool.slice(start, start + pageSize);
 
-    const response = {
-      page: (raw as any).page ?? page,
-      pageSize: withIcons.length,
-      maxPageSize: withIcons.length,
-      pageCount: (raw as any).pageCount ?? (filteredItems.length > 0 ? (raw as any).pageCount ?? 1 : 0),
-      resultCountCapped: (raw as any).resultCountCapped ?? false,
-      results: withIcons,
-    };
+    // Icons are resolved per response, only for the rows actually being sent,
+    // and `getItemMedia` results are stable enough that the CDN cache absorbs
+    // the repeat cost across page views.
+    const results = await mapWithConcurrency(slice, MEDIA_CONCURRENCY, async (item) => {
+      if (item.iconUrl) return item;
+      try {
+        const media = await api.getItemMedia(item.id);
+        const iconUrl =
+          media?.assets?.find((asset) => asset.key === 'icon')?.value ??
+          media?.assets?.[0]?.value ??
+          null;
+        return iconUrl ? { ...item, iconUrl } : item;
+      } catch {
+        return item;
+      }
+    });
 
-    return NextResponse.json(response, {
-      headers: {
-        'Cache-Control': 'public, s-maxage=3600, stale-while-revalidate=7200', // 1 hour
-      },
-    });
-  } catch (error: any) {
-    console.error('Error searching items:', error);
-    console.error('Error details:', {
-      message: error.message,
-      status: error.response?.status,
-      data: error.response?.data,
-      stack: error.stack,
-    });
     return NextResponse.json(
-      { 
-        error: error.message || 'Failed to search items',
-        details: error.response?.data || undefined,
+      {
+        page,
+        pageSize,
+        maxPageSize: pageSize,
+        pageCount: total === 0 ? 0 : Math.max(1, Math.ceil(total / pageSize)),
+        resultCount: total,
+        resultCountCapped: total >= MAX_HYDRATE,
+        servedFromIndex,
+        query,
+        results,
       },
-      { status: error.response?.status || 500 }
+      {
+        headers: {
+          'Cache-Control': 'public, s-maxage=900, stale-while-revalidate=3600',
+        },
+      }
+    );
+  } catch (error) {
+    console.error('[items/search] failed:', error instanceof Error ? error.message : error);
+    // Never forward upstream error bodies to the client.
+    return NextResponse.json(
+      { error: 'Search is temporarily unavailable. Please try again.' },
+      { status: 502 }
     );
   }
 }
+

@@ -1,11 +1,21 @@
 import type { Auction, PriceSnapshot, OHLCV } from '@/types';
+import {
+  getBucketSize,
+  getBucketStart,
+  normalizeTimeframe,
+  type CandleInterval,
+} from '@/lib/timeframes';
 
 export interface PriceStats {
   minBuyout: number;
   maxBuyout: number;
   avgPrice: number;
   medianPrice: number;
-  marketPrice: number; // weighted by quantity
+  /**
+   * The going rate: the cheapest live listing, i.e. what a buyer pays today.
+   * The quantity-weighted mean is reported separately as `avgPrice`.
+   */
+  marketPrice: number;
   totalListings: number;
   totalQuantity: number;
   uniqueSellers: number;
@@ -37,9 +47,11 @@ export function calculatePriceStats(auctions: Auction[]): PriceStats | null {
   return {
     minBuyout: sorted[0],
     maxBuyout: sorted[sorted.length - 1],
-    avgPrice: mean,
+    avgPrice: totalQuantity > 0 ? weightedSum / totalQuantity : mean,
     medianPrice: sorted[Math.floor(sorted.length / 2)],
-    marketPrice: totalQuantity > 0 ? weightedSum / totalQuantity : 0,
+    // Market price is the cheapest active listing, not the weighted mean — see
+    // the note on PriceStats.marketPrice.
+    marketPrice: sorted[0],
     totalListings: validAuctions.length,
     totalQuantity,
     uniqueSellers,
@@ -48,64 +60,137 @@ export function calculatePriceStats(auctions: Auction[]): PriceStats | null {
   };
 }
 
+/**
+ * Aggregates price snapshots into OHLCV candles for a given timeframe.
+ *
+ * Notes on correctness, since the previous version produced misleading charts:
+ *
+ * 1. Buckets are computed with `getBucketStart`, which aligns day-and-larger
+ *    intervals to calendar boundaries instead of a flat 30/90/365-day divisor.
+ * 2. Open/close come from the first/last snapshot *in the bucket*, and
+ *    high/low are taken across every snapshot's full price range — not just
+ *    `minBuyout`, which ignored the actual market price entirely.
+ * 3. Snapshots are sorted before bucketing, so a candle's open is genuinely
+ *    the earliest observation rather than whatever order the store returned.
+ * 4. Empty buckets inside the observed range are left as gaps (lightweight-
+ *    charts renders them as gaps rather than fake flat candles) unless
+ *    `fillGaps` is set.
+ */
 export function aggregateToOHLCV(
   snapshots: PriceSnapshot[],
-  interval: '1h' | '6h' | '12h' | '1d' | '3d' | '1w' | '2w' | '1m' | '3m' | '6m' | '1y'
+  // Typed loosely on purpose: persisted settings and older stored values can
+  // carry uppercase labels like '1M'. Normalisation below makes those safe
+  // instead of silently aggregating them as something else.
+  interval: CandleInterval | (string & {}),
+  options: { fillGaps?: boolean } = {}
 ): OHLCV[] {
   if (snapshots.length === 0) return [];
-  
-  const intervalMs = getIntervalMs(interval);
+
+  const { fillGaps = false } = options;
+  const normalized = normalizeTimeframe(interval);
+
+  const ordered = [...snapshots].sort((a, b) => a.timestamp - b.timestamp);
   const grouped = new Map<number, PriceSnapshot[]>();
-  
-  // Group snapshots by time interval
-  snapshots.forEach(snapshot => {
-    const timeKey = Math.floor(snapshot.timestamp / intervalMs) * intervalMs;
-    if (!grouped.has(timeKey)) {
-      grouped.set(timeKey, []);
-    }
-    grouped.get(timeKey)!.push(snapshot);
-  });
-  
-  // Convert groups to OHLCV data
+
+  for (const snapshot of ordered) {
+    if (!Number.isFinite(snapshot.timestamp)) continue;
+    const key = getBucketStart(snapshot.timestamp, normalized);
+    const bucket = grouped.get(key);
+    if (bucket) bucket.push(snapshot);
+    else grouped.set(key, [snapshot]);
+  }
+
   const ohlcvData: OHLCV[] = [];
-  
-  grouped.forEach((groupSnapshots, timeKey) => {
-    if (groupSnapshots.length === 0) return;
-    
-    const prices = groupSnapshots.map(s => s.minBuyout).filter(p => p > 0);
-    if (prices.length === 0) return;
-    
-    const volumes = groupSnapshots.map(s => s.totalQuantity);
-    const totalVolume = volumes.reduce((a, b) => a + b, 0);
-    
+
+  for (const [time, bucket] of grouped) {
+    if (bucket.length === 0) continue;
+
+    // Each snapshot contributes a price; high/low are the extremes across all
+    // of them, while open/close are the first/last *valid* observation in the
+    // bucket. Resolving open/close from the resolved price list rather than
+    // blindly from bucket[0]/bucket[last] matters because an item with no
+    // listings logs zero-price snapshots, and one of those at the start of a
+    // bucket used to discard the entire candle.
+    const prices: number[] = [];
+    let high = -Infinity;
+    let low = Infinity;
+    let volume = 0;
+
+    for (const snapshot of bucket) {
+      const price = resolveSnapshotPrice(snapshot);
+      if (price !== null) {
+        prices.push(price);
+        if (price > high) high = price;
+        if (price < low) low = price;
+      }
+      const quantity = snapshot.totalQuantity;
+      if (typeof quantity === 'number' && Number.isFinite(quantity) && quantity > 0) {
+        volume += quantity;
+      }
+    }
+
+    if (prices.length === 0) continue;
+
+    const open = prices[0];
+    const close = prices[prices.length - 1];
+
     ohlcvData.push({
-      time: timeKey,
-      open: prices[0],
-      high: Math.max(...prices),
-      low: Math.min(...prices),
-      close: prices[prices.length - 1],
-      volume: totalVolume,
+      time,
+      open,
+      // Keep the wick consistent with the body when only one price was known.
+      high: Math.max(high, open, close),
+      low: Math.min(low, open, close),
+      close,
+      volume,
     });
-  });
-  
-  return ohlcvData.sort((a, b) => a.time - b.time);
+  }
+
+  ohlcvData.sort((a, b) => a.time - b.time);
+
+  return fillGaps ? fillMissingBuckets(ohlcvData, normalized) : ohlcvData;
 }
 
-function getIntervalMs(interval: string): number {
-  const intervals: Record<string, number> = {
-    '1h': 60 * 60 * 1000,
-    '6h': 6 * 60 * 60 * 1000,
-    '12h': 12 * 60 * 60 * 1000,
-    '1d': 24 * 60 * 60 * 1000,
-    '3d': 3 * 24 * 60 * 60 * 1000,
-    '1w': 7 * 24 * 60 * 60 * 1000,
-    '2w': 14 * 24 * 60 * 60 * 1000,
-    '1m': 30 * 24 * 60 * 60 * 1000,
-    '3m': 90 * 24 * 60 * 60 * 1000,
-    '6m': 180 * 24 * 60 * 60 * 1000,
-    '1y': 365 * 24 * 60 * 60 * 1000,
-  };
-  return intervals[interval] || intervals['1d'];
+function positiveOr(...values: Array<number | undefined>): number | null {
+  for (const value of values) {
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
+  }
+  return null;
+}
+
+/** Best available positive price for a single snapshot. */
+function resolveSnapshotPrice(snapshot: PriceSnapshot): number | null {
+  return positiveOr(snapshot.marketPrice, snapshot.minBuyout, snapshot.avgPrice, snapshot.medianPrice);
+}
+
+/**
+ * Optionally carries the last close forward across empty buckets.
+ *
+ * Only used when a caller explicitly asks for it, because an auction item
+ * with no listings for three days genuinely had no trades — drawing a flat
+ * candle there would imply a price that never existed.
+ */
+function fillMissingBuckets(candles: OHLCV[], interval: CandleInterval): OHLCV[] {
+  if (candles.length < 2) return candles;
+
+  const bucketSize = getBucketSize(interval);
+  if (bucketSize <= 0) return candles;
+
+  const filled: OHLCV[] = [];
+  for (let i = 0; i < candles.length; i++) {
+    const current = candles[i];
+    filled.push(current);
+
+    if (i === candles.length - 1) break;
+    const next = candles[i + 1];
+    let expected = current.time + bucketSize;
+    let previousClose = current.close;
+
+    while (expected < next.time) {
+      filled.push({ time: expected, open: previousClose, high: previousClose, low: previousClose, close: previousClose, volume: 0 });
+      expected += bucketSize;
+    }
+  }
+  return filled;
 }
 
 export function calculatePriceChange(current: number, previous: number): {

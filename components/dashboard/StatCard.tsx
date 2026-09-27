@@ -1,6 +1,6 @@
 'use client';
 
-import { ReactNode } from 'react';
+import { memo, ReactNode } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { cn } from '@/lib/utils';
 
@@ -18,9 +18,13 @@ interface StatCardProps {
 }
 
 /**
- * Reusable stat card for dashboard
+ * Reusable stat card for dashboard.
+ *
+ * Memoized so that a market refresh only re-renders the cards whose props
+ * actually changed. The caller must therefore hoist the `icon` element and
+ * pass primitives, or React will see new props and re-render anyway.
  */
-export function StatCard({
+export const StatCard = memo(function StatCard({
   icon,
   title,
   value,
@@ -64,4 +68,4 @@ export function StatCard({
       </CardContent>
     </Card>
   );
-}
+});

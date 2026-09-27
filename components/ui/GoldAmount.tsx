@@ -1,5 +1,6 @@
 'use client';
 
+import { memo } from 'react';
 import { cn } from '@/lib/utils';
 
 interface GoldAmountProps {
@@ -7,7 +8,14 @@ interface GoldAmountProps {
   className?: string;
 }
 
-export function GoldAmount({ copper, className }: GoldAmountProps) {
+/**
+ * Renders a copper amount as gold/silver/copper.
+ *
+ * Memoized: this renders ~12 times per dashboard and takes only a number and
+ * an optional className, so it is by far the cheapest place to stop a price
+ * refresh from re-rendering the whole page.
+ */
+export const GoldAmount = memo(function GoldAmount({ copper, className }: GoldAmountProps) {
   const amount = Math.round(copper);
   const absolute = Math.abs(amount);
   const gold = Math.floor(absolute / 10000);
@@ -24,4 +32,4 @@ export function GoldAmount({ copper, className }: GoldAmountProps) {
       <span className="copper-text">{copperAmount}c</span>
     </span>
   );
-}
+});

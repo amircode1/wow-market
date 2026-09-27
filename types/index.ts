@@ -175,9 +175,10 @@ export interface PriceSnapshot {
   timestamp: number;
   minBuyout: number;
   maxBuyout: number;
-  avgPrice: number;
+  avgPrice: number; // quantity-weighted mean
   medianPrice: number;
-  marketPrice: number; // weighted by quantity
+  /** The going rate: the cheapest live listing. */
+  marketPrice: number;
   totalListings: number;
   totalQuantity: number;
   uniqueSellers: number;
@@ -264,6 +265,13 @@ export interface SearchResponse<T> {
   maxPageSize: number;
   pageCount: number;
   resultCountCapped: boolean;
+  /** Echo of the query the results were produced for. */
+  query?: string;
+  /**
+   * Total number of ranked matches available across all pages. Only present on
+   * our own search endpoint; Blizzard's upstream responses omit it.
+   */
+  resultCount?: number;
 }
 
 // UI State Types

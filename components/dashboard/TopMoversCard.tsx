@@ -1,6 +1,6 @@
 'use client';
 
-import { ReactNode } from 'react';
+import { memo, ReactNode } from 'react';
 import { TrendingUp, TrendingDown } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -27,9 +27,13 @@ interface TopMoversCardProps {
 }
 
 /**
- * Card displaying top gainers or losers
+ * Card displaying top gainers or losers.
+ *
+ * Memoized on the assumption that `items` is a referentially stable array
+ * (see `useDashboardData`) and `footer` is a hoisted element. Without both,
+ * every market refresh would still rebuild this whole list.
  */
-export function TopMoversCard({
+export const TopMoversCard = memo(function TopMoversCard({
   title = 'Top Movers',
   description,
   items,
@@ -94,4 +98,4 @@ export function TopMoversCard({
       </CardContent>
     </Card>
   );
-}
+});

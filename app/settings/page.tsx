@@ -253,12 +253,15 @@ export default function SettingsPage() {
                   className="mt-2 px-3 py-2 border border-border rounded-md bg-background text-text-primary"
                 >
                   <option value="1h">1 Hour</option>
+                  <option value="4h">4 Hours</option>
                   <option value="6h">6 Hours</option>
-                  <option value="12h">12 Hours</option>
                   <option value="1d">1 Day</option>
                   <option value="3d">3 Days</option>
                   <option value="1w">1 Week</option>
                   <option value="1m">1 Month</option>
+                  <option value="3m">3 Months</option>
+                  <option value="6m">6 Months</option>
+                  <option value="1y">1 Year</option>
                 </select>
               </div>
 

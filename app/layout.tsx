@@ -50,10 +50,17 @@ export default function RootLayout({
       <body
         className={`${inter.variable} ${jetbrainsMono.variable} font-sans antialiased bg-background text-text-primary`}
       >
-        <Suspense fallback={null}>
-          <NavigationProgress />
-        </Suspense>
+        {/* Inside <Providers> on purpose: NavigationProgress reads
+            `useIsFetching()`, which throws without a QueryClientProvider. When
+            it sat above Providers it always fell back to 0 in-flight queries,
+            so the bar finished on its own timer right after the route
+            committed — appearing *after* the load instead of during it. */}
         <Providers>
+          {/* Suspense is still required: `useSearchParams` opts the subtree out
+              of static prerendering without a boundary. */}
+          <Suspense fallback={null}>
+            <NavigationProgress />
+          </Suspense>
           <div className="min-h-screen flex flex-col">
             <Header />
             <main className="flex-1">

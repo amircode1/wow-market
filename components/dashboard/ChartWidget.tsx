@@ -2,20 +2,14 @@
 
 import { ReactNode } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { Button } from '@/components/ui/button';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
+import { TimeframeSelector } from '@/components/charts/TimeframeSelector';
+import { DASHBOARD_TIMEFRAMES, type TimeframeValue } from '@/lib/timeframes';
 
 interface ChartWidgetProps {
   title?: string;
   children?: ReactNode;
   timeframe?: string;
-  onTimeframeChange?: (timeframe: string) => void;
+  onTimeframeChange?: (timeframe: TimeframeValue) => void;
   isLoading?: boolean;
   actions?: ReactNode;
 }
@@ -31,34 +25,18 @@ export function ChartWidget({
   isLoading,
   actions,
 }: ChartWidgetProps) {
-  const timeframes = [
-    { value: '1h', label: '1H' },
-    { value: '4h', label: '4H' },
-    { value: '1d', label: '1D' },
-    { value: '1w', label: '1W' },
-    { value: '1m', label: '1M' },
-  ];
-
   return (
     <Card>
       <CardHeader>
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <CardTitle>{title}</CardTitle>
           <div className="flex items-center gap-2">
             {onTimeframeChange && (
-              <div className="flex gap-1">
-                {timeframes.map((tf) => (
-                  <Button
-                    key={tf.value}
-                    variant={timeframe === tf.value ? 'default' : 'outline'}
-                    size="sm"
-                    onClick={() => onTimeframeChange(tf.value)}
-                    className="h-8 px-2 text-xs"
-                  >
-                    {tf.label}
-                  </Button>
-                ))}
-              </div>
+              <TimeframeSelector
+                value={timeframe}
+                onChange={onTimeframeChange}
+                options={DASHBOARD_TIMEFRAMES}
+              />
             )}
             {actions}
           </div>

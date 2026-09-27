@@ -1,6 +1,26 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getBlizzardAPI } from '@/lib/blizzard-api-helper';
 
+/**
+ * Aggregate realm-list cache.
+ *
+ * This endpoint is a fan-out: it fetches the connected-realm index and then
+ * hydrates up to 120 realm details with concurrency 4. That made it the slowest
+ * route in the app and it ran on *every* page load (the header realm selector
+ * mounts globally), so each visit paid the full cost twice — once per region.
+ *
+ * The response is CDN-cached for a day, but dev has no CDN, and even in
+ * production the first visitor per region still waits. Caching the assembled
+ * result in-process removes both problems.
+ */
+interface AggregateEntry {
+  data: unknown;
+  expires: number;
+}
+const aggregateCache = new Map<string, AggregateEntry>();
+const AGGREGATE_TTL_MS = 60 * 60 * 1000;
+const AGGREGATE_MAX_ENTRIES = 20;
+
 async function fetchWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
   let timeout: NodeJS.Timeout;
 
@@ -38,7 +58,22 @@ async function fetchRealmDetailsWithConcurrency(api: ReturnType<typeof getBlizza
 }
 
 export async function GET(request: NextRequest) {
+  const region = new URL(request.url).searchParams.get('region') || 'us';
+  const cacheKey = region;
+
   try {
+    const cached = aggregateCache.get(cacheKey);
+    if (cached && cached.expires > Date.now()) {
+      return NextResponse.json(cached.data, {
+        headers: {
+          'Cache-Control': 'public, s-maxage=86400, stale-while-revalidate=604800',
+          'X-Cache': 'HIT',
+        },
+      });
+    }
+    // An empty result means the fan-out failed; don't pin it for an hour.
+    if (cached) aggregateCache.delete(cacheKey);
+
     const api = getBlizzardAPI(request);
     const index = await api.getConnectedRealms();
     const realmIds = (index.connected_realms || [])
@@ -54,9 +89,18 @@ export async function GET(request: NextRequest) {
     const realmsToFetch = realmIds.slice(0, 120);
     const realms = await fetchRealmDetailsWithConcurrency(api, realmsToFetch);
 
+    if (realms.length > 0) {
+      if (aggregateCache.size >= AGGREGATE_MAX_ENTRIES) {
+        const oldest = aggregateCache.keys().next();
+        if (!oldest.done) aggregateCache.delete(oldest.value);
+      }
+      aggregateCache.set(cacheKey, { data: realms, expires: Date.now() + AGGREGATE_TTL_MS });
+    }
+
     return NextResponse.json(realms, {
       headers: {
         'Cache-Control': 'public, s-maxage=86400, stale-while-revalidate=604800',
+        'X-Cache': 'MISS',
       },
     });
   } catch (error: any) {

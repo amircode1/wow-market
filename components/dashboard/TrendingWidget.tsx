@@ -1,12 +1,16 @@
 'use client';
 
+import { memo } from 'react';
 import { BarChart3 } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import Link from 'next/link';
+import { GoldAmount } from '@/components/ui/GoldAmount';
 
 export interface TrendingItem {
   id: number;
   name: string;
+  /** Lowest active listing, in copper. */
+  price?: number;
   volume?: number;
   icon?: string;
   change?: number;
@@ -20,9 +24,12 @@ interface TrendingWidgetProps {
 }
 
 /**
- * Widget showing trending items by volume
+ * Widget showing trending items by volume.
+ *
+ * Memoized so a market refresh only re-renders when the item list itself
+ * changes — `items` must be referentially stable.
  */
-export function TrendingWidget({
+export const TrendingWidget = memo(function TrendingWidget({
   items,
   isLoading,
   title = 'Trending Items',
@@ -57,9 +64,11 @@ export function TrendingWidget({
                   <div className="flex-1 min-w-0">
                     <div className="font-medium line-clamp-1">{item.name}</div>
                     <div className="text-xs text-text-secondary">
+                      <GoldAmount copper={item.price ?? 0} />
+                    </div>
+                    <div className="text-xs text-text-secondary">
                       {(item.volume || 0).toLocaleString()} listings
                     </div>
-                    <div className="text-xs text-text-secondary">Ranked by listed quantity</div>
                   </div>
                 </div>
               </Link>
@@ -73,4 +82,4 @@ export function TrendingWidget({
       </CardContent>
     </Card>
   );
-}
+});

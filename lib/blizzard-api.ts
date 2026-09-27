@@ -2,6 +2,7 @@ import axios, { AxiosInstance } from 'axios';
 import { getBlizzardConfig } from '@/config/blizzard';
 import type {
   ConnectedRealm,
+  Auction,
   AuctionHouse,
   Item,
   ItemMedia,
@@ -10,6 +11,24 @@ import type {
   Realm,
   WowTokenPrice
 } from '@/types';
+
+/** How long an item-name search stays memoised inside the API client. */
+const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+
+/** Upper bound on memoised search entries so long-lived instances don't grow forever. */
+const SEARCH_CACHE_MAX_ENTRIES = 200;
+
+/** Auction/commodity/token data: matches Blizzard's own refresh cadence. */
+const AUCTION_CACHE_TTL_MS = 5 * 60 * 1000;
+/** Item icons never change for a given id. */
+const MEDIA_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+/** The connected-realm index changes rarely. */
+const INDEX_CACHE_TTL_MS = 60 * 60 * 1000;
+/** Static item/realm metadata. */
+const STATIC_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** Upper bound on cached GET responses. */
+const RESPONSE_CACHE_MAX_ENTRIES = 300;
 
 class BlizzardAPIClient {
   private region: string;
@@ -21,6 +40,10 @@ class BlizzardAPIClient {
   private tokenExpiresAt: number | null = null;
   private tokenPromise: Promise<string> | null = null;
   private baseUrl: string;
+  private searchCache = new Map<string, { value: SearchResponse<Item>; expires: number }>();
+  private responseCache = new Map<string, { value: unknown; expires: number }>();
+  /** In-flight GETs, so duplicate concurrent requests share one upstream call. */
+  private inFlight = new Map<string, Promise<unknown>>();
 
   constructor(regionOverride?: string) {
     const config = getBlizzardConfig(regionOverride as any);
@@ -32,7 +55,12 @@ class BlizzardAPIClient {
     this.clientSecret = config.clientSecret;
     
     this.axiosInstance = axios.create({
-      timeout: 10000,
+      // The old 10s timeout was far too aggressive: Blizzard's dynamic auction
+      // endpoints were measured taking 10-37s, so requests were aborting and the
+      // routes were returning 500/502 for data that would have arrived seconds
+      // later. In-process caching now absorbs the repeat cost, so a generous
+      // timeout costs nothing on a hit and avoids spurious failures on a miss.
+      timeout: 60000,
       baseURL: this.baseUrl,
     });
   }
@@ -133,8 +161,35 @@ class BlizzardAPIClient {
     }
   }
 
+  /**
+   * Performs a GET with two layers of protection against slow, redundant
+   * upstream calls:
+   *
+   * 1. **In-flight de-duplication** — concurrent identical GETs share a single
+   *    promise. The realm selector alone fires `/realms?region=us` and
+   *    `?region=eu` on every page load, and several components request the same
+   *    auctions payload at once; without this each one became its own 30s call.
+   * 2. **A short response cache** — keyed by region + full URL, so a repeated
+   *    request is served from memory instead of round-tripping to Blizzard,
+   *    whose dynamic endpoints are slow (measured ~29s for a realm's auctions
+   *    and ~31s for commodities, which is by far the dominant page-load cost).
+   *
+   * Failures are never cached, so a transient upstream error doesn't stick.
+   */
   private async request<T>(endpoint: string, params: Record<string, any> = {}): Promise<T> {
-    return this.withAuth(async (token) => {
+    const key = `${this.region}|${endpoint}|${JSON.stringify(params, Object.keys(params).sort())}`;
+
+    const cached = this.responseCache.get(key);
+    if (cached && cached.expires > Date.now()) {
+      return cached.value as T;
+    }
+
+    const inFlight = this.inFlight.get(key);
+    if (inFlight) {
+      return inFlight as Promise<T>;
+    }
+
+    const promise = this.withAuth(async (token) => {
       try {
         const response = await this.axiosInstance.get<T>(endpoint, {
           headers: {
@@ -145,6 +200,19 @@ class BlizzardAPIClient {
             ...params,
           },
         });
+
+        if (this.isCacheable(endpoint, params)) {
+          if (this.responseCache.size >= RESPONSE_CACHE_MAX_ENTRIES) {
+            // Map preserves insertion order, so the first key is the oldest.
+            const oldest = this.responseCache.keys().next();
+            if (!oldest.done) this.responseCache.delete(oldest.value);
+          }
+          this.responseCache.set(key, {
+            value: response.data,
+            expires: Date.now() + this.cacheTtlFor(endpoint, params),
+          });
+        }
+
         return response.data;
       } catch (error: any) {
         // Log detailed error for debugging
@@ -158,7 +226,38 @@ class BlizzardAPIClient {
         });
         throw error;
       }
+    }).finally(() => {
+      this.inFlight.delete(key);
     });
+
+    this.inFlight.set(key, promise);
+    return promise;
+  }
+
+  /**
+   * Dynamic auction data changes on Blizzard's schedule, not per request, so
+   * a short cache is safe. Search results are excluded — they already have
+   * their own pool cache and index, and a stale one would mask new items.
+   */
+  private isCacheable(endpoint: string, params: Record<string, any>): boolean {
+    if (endpoint.includes('/search/')) return false;
+    // Auth/OAuth and any explicitly non-cacheable namespace.
+    if (params.noCache) return false;
+    return true;
+  }
+
+  private cacheTtlFor(endpoint: string, _params: Record<string, any>): number {
+    if (endpoint.includes('/auctions') || endpoint.includes('/token')) {
+      return AUCTION_CACHE_TTL_MS;
+    }
+    if (endpoint.includes('/media/')) {
+      return MEDIA_CACHE_TTL_MS;
+    }
+    if (endpoint.includes('connected-realm/index')) {
+      return INDEX_CACHE_TTL_MS;
+    }
+    // Item/static metadata: stable for days.
+    return STATIC_CACHE_TTL_MS;
   }
 
   // Public API methods
@@ -182,7 +281,10 @@ class BlizzardAPIClient {
 
   // Region-wide commodities auction house (trade goods, etc.)
   async getCommodities() {
-    return this.request<{ auctions: Array<{ item: { id: number }; quantity: number; unit_price: number }> }>(
+    // Typed as the full Auction shape even though commodities omit `id` and
+    // `time_left`, so downstream summarization can treat both auction sources
+    // uniformly. The summarizer only reads item.id / quantity / unit_price.
+    return this.request<{ auctions: Auction[] }>(
       `/data/wow/auctions/commodities`,
       {
         namespace: `dynamic-${this.region}`,
@@ -196,19 +298,40 @@ class BlizzardAPIClient {
     });
   }
 
-  async searchItems(query: string, page: number = 1) {
-    // Build params object with proper encoding
+  /**
+   * Searches items by name.
+   *
+   * `pageSize` defaults to 20 (Blizzard's max for this endpoint is larger but
+   * larger pages cost more hydration calls on our side). Results are memoised
+   * per region for a short window because the same query is typically issued
+   * once per keystroke-debounce and again by the typeahead endpoint.
+   */
+  async searchItems(query: string, page: number = 1, pageSize: number = 20) {
+    const key = `${this.region}|${query.toLowerCase()}|${page}|${pageSize}`;
+    const cached = this.searchCache.get(key);
+    if (cached && cached.expires > Date.now()) {
+      return cached.value;
+    }
+
     const params: Record<string, any> = {
       namespace: `static-${this.region}`,
       orderby: 'name',
-      _page: page.toString(),
-      _pageSize: '20',
+      _page: String(page),
+      _pageSize: String(pageSize),
     };
-    
-    // Add name filter - Blizzard API expects name.en_US format
+
+    // Blizzard expects a locale-qualified name filter. `request()` already
+    // forces en_US, so keep the two in sync.
     params['name.en_US'] = query;
-    
-    return this.request<SearchResponse<Item>>('/data/wow/search/item', params);
+
+    const value = await this.request<SearchResponse<Item>>('/data/wow/search/item', params);
+    if (this.searchCache.size >= SEARCH_CACHE_MAX_ENTRIES) {
+      // Map preserves insertion order, so the first key is the oldest entry.
+      const oldest = this.searchCache.keys().next();
+      if (!oldest.done) this.searchCache.delete(oldest.value);
+    }
+    this.searchCache.set(key, { value, expires: Date.now() + SEARCH_CACHE_TTL_MS });
+    return value;
   }
 
   async getItemDetails(itemId: number) {
