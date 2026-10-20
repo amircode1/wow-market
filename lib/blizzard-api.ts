@@ -30,6 +30,50 @@ const STATIC_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 /** Upper bound on cached GET responses. */
 const RESPONSE_CACHE_MAX_ENTRIES = 300;
 
+/**
+ * The upstream request budget, in requests per second.
+ *
+ * Blizzard allows 100 requests/second per account, and answering with a 429
+ * costs the whole crawl: the hydration pass runs at a concurrency of 40, so
+ * without a limiter it blows straight through the budget and starts getting
+ * rejected. The limiter keeps the crawl just under the ceiling.
+ */
+const REQUESTS_PER_SECOND = 90;
+
+/** How long a 429 is honoured before the request is retried. */
+const RATE_LIMIT_BACKOFF_MS = 2000;
+
+/**
+ * A sliding-window rate limiter.
+ *
+ * The window is one second, so a burst of 40 concurrent requests is spread
+ * across it rather than fired at once.
+ */
+class RateLimiter {
+  private timestamps: number[] = [];
+
+  /** Waits until another request is allowed through. */
+  async acquire(): Promise<void> {
+    for (;;) {
+      const now = Date.now();
+      // Drop the timestamps that have aged out of the window.
+      this.timestamps = this.timestamps.filter((time) => now - time < 1000);
+
+      if (this.timestamps.length < REQUESTS_PER_SECOND) {
+        this.timestamps.push(now);
+        return;
+      }
+
+      // The oldest request in the window decides how long to wait.
+      const waitMs = 1000 - (now - this.timestamps[0]) + 5;
+      await new Promise((resolve) => setTimeout(resolve, Math.max(waitMs, 10)));
+    }
+  }
+}
+
+/** The limiter is shared by every region client, because the budget is per account. */
+const globalRateLimiter = new RateLimiter();
+
 class BlizzardAPIClient {
   private region: string;
   private accessToken: string;
@@ -190,41 +234,54 @@ class BlizzardAPIClient {
     }
 
     const promise = this.withAuth(async (token) => {
-      try {
-        const response = await this.axiosInstance.get<T>(endpoint, {
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
-          params: {
-            locale: 'en_US',
-            ...params,
-          },
-        });
+      // A 429 means the account blew through its request budget. Retrying
+      // once after a short pause recovers the request; without the retry the
+      // hydration crawl silently drops every item it was in the middle of.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await globalRateLimiter.acquire();
 
-        if (this.isCacheable(endpoint, params)) {
-          if (this.responseCache.size >= RESPONSE_CACHE_MAX_ENTRIES) {
-            // Map preserves insertion order, so the first key is the oldest.
-            const oldest = this.responseCache.keys().next();
-            if (!oldest.done) this.responseCache.delete(oldest.value);
-          }
-          this.responseCache.set(key, {
-            value: response.data,
-            expires: Date.now() + this.cacheTtlFor(endpoint, params),
+          const response = await this.axiosInstance.get<T>(endpoint, {
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+            params: {
+              locale: 'en_US',
+              ...params,
+            },
           });
+  
+          if (this.isCacheable(endpoint, params)) {
+            if (this.responseCache.size >= RESPONSE_CACHE_MAX_ENTRIES) {
+              // Map preserves insertion order, so the first key is the oldest.
+              const oldest = this.responseCache.keys().next();
+              if (!oldest.done) this.responseCache.delete(oldest.value);
+            }
+            this.responseCache.set(key, {
+              value: response.data,
+              expires: Date.now() + this.cacheTtlFor(endpoint, params),
+            });
+          }
+  
+          return response.data;
+      } catch (error: any) {
+        const status = error?.response?.status;
+        if (status === 429 && attempt < 3) {
+          await new Promise((resolve) => setTimeout(resolve, RATE_LIMIT_BACKOFF_MS));
+          continue;
         }
 
-        return response.data;
-      } catch (error: any) {
         // Log detailed error for debugging
         console.error('API Request Error:', {
           endpoint,
           params,
-          status: error.response?.status,
+          status,
           statusText: error.response?.statusText,
           data: error.response?.data,
           message: error.message,
         });
         throw error;
+      }
       }
     }).finally(() => {
       this.inFlight.delete(key);
@@ -340,10 +397,56 @@ class BlizzardAPIClient {
     });
   }
 
+  /**
+   * Fetches the metadata for a single item.
+   *
+   * Used by the background metadata hydrator, which resolves the names and
+   * classes of listed items in small batches. A 404 means the id does not
+   * exist, which is not an error worth propagating.
+   *
+   * The live and Classic catalogues live in *separate* namespaces, and their
+   * id spaces overlap only partially: an id such as 23704 ("Eversong Port")
+   * 404s in `static-us` but resolves in `static-classic-us`. Auction listings
+   * do not say which flavour they belong to, so a miss in the live namespace
+   * is retried against the Classic one before the id is given up on.
+   */
+  async getItemMeta(itemId: number): Promise<Item | undefined> {
+    for (const namespace of this.itemNamespaces()) {
+      try {
+        return await this.request<Item>(`/data/wow/item/${itemId}`, { namespace });
+      } catch (error: any) {
+        // Only a 404 means "try the next namespace". A 401/429/5xx is a real
+        // failure that the other namespaces would hit as well.
+        if (error?.response?.status !== 404) throw error;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * The namespaces an item may live in, in the order they are tried.
+   *
+   * `static-{region}` is the current retail catalogue and `static-classic-
+   * {region}` is Classic Era. Both are needed because the auction house lists
+   * items from either flavour and does not say which.
+   */
+  private itemNamespaces(): string[] {
+    return [`static-${this.region}`, `static-classic-${this.region}`];
+  }
+
   async getItemMedia(itemId: number) {
-    return this.request<ItemMedia>(`/data/wow/media/item/${itemId}`, {
-      namespace: `static-${this.region}`,
-    });
+    // The media endpoint mirrors the item namespaces: an id that only exists
+    // in the Classic catalogue has no media under the live namespace.
+    let lastError: unknown;
+    for (const namespace of this.itemNamespaces()) {
+      try {
+        return await this.request<ItemMedia>(`/data/wow/media/item/${itemId}`, { namespace });
+      } catch (error: any) {
+        lastError = error;
+        if (error?.response?.status !== 404) throw error;
+      }
+    }
+    throw lastError ?? new Error(`No media for item ${itemId}`);
   }
 
   async getRecipe(recipeId: number) {
@@ -360,12 +463,25 @@ class BlizzardAPIClient {
   }
 
   // Utility methods
-  getItemIconUrl(itemId: number): string {
-    return `https://render.worldofwarcraft.com/us/icons/56/${itemId}.jpg`;
+  /**
+   * The icon URL for an item.
+   *
+   * The render service keys its images by the *file* id, which the media
+   * endpoint reports as `file_data_id` — building the URL from the item id
+   * returns a 403. The item id is only a fallback for the local placeholder.
+   */
+  getItemIconUrl(itemId: number, fileDataId?: number): string {
+    if (fileDataId) {
+      return `https://render.worldofwarcraft.com/${this.region}/icons/56/${fileDataId}.jpg`;
+    }
+    return '/item-placeholder.svg';
   }
 
-  getItemIconUrlHighRes(itemId: number): string {
-    return `https://render.worldofwarcraft.com/us/icons/256/${itemId}.jpg`;
+  getItemIconUrlHighRes(itemId: number, fileDataId?: number): string {
+    if (fileDataId) {
+      return `https://render.worldofwarcraft.com/${this.region}/icons/256/${fileDataId}.jpg`;
+    }
+    return '/item-placeholder.svg';
   }
 
   /**

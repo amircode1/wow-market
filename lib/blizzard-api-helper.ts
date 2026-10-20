@@ -31,3 +31,20 @@ export function getBlizzardAPI(request?: NextRequest): BlizzardAPIClient {
   return client;
 }
 
+/**
+ * The shared client for a region, without needing a request object.
+ *
+ * The background metadata hydrator runs outside any request, so it needs
+ * direct access to the cached client — and therefore to the cached OAuth
+ * token.
+ */
+export function getBlizzardAPIForRegion(region: string): BlizzardAPIClient {
+  const normalized = isValidRegion(region) ? region : 'us';
+  let client = clients.get(normalized);
+  if (!client) {
+    client = new BlizzardAPIClient(normalized);
+    clients.set(normalized, client);
+  }
+  return client;
+}
+

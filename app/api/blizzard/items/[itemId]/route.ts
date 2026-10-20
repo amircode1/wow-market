@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getBlizzardAPI } from '@/lib/blizzard-api-helper';
+import { getBlizzardAPI, getBlizzardAPIForRegion } from '@/lib/blizzard-api-helper';
+import { hydrateIconFileIds, hydrateMetadataNow } from '@/lib/item-meta-cache';
+import { isValidRegion } from '@/config/blizzard';
 
 export async function GET(
   request: NextRequest,
@@ -8,7 +10,7 @@ export async function GET(
   try {
     const { itemId: itemIdStr } = await params;
     const itemId = parseInt(itemIdStr);
-    
+
     if (isNaN(itemId)) {
       return NextResponse.json(
         { error: 'Invalid item ID' },
@@ -16,8 +18,28 @@ export async function GET(
       );
     }
 
+    const { searchParams } = new URL(request.url);
+    const regionParam = searchParams.get('region') || 'us';
+    const region = isValidRegion(regionParam) ? regionParam : 'us';
+
     const api = getBlizzardAPI(request);
     const data = await api.getItemDetails(itemId);
+
+    // Cache the metadata so the market summaries can pick it up. The item
+    // detail page is the one place that waits for a single item, so it is the
+    // right place to pay the round trip.
+    await hydrateMetadataNow(region, [itemId], async (targetRegion, targetId) => {
+      const targetApi = getBlizzardAPIForRegion(targetRegion);
+      return (await targetApi.getItemMeta(targetId)) ?? undefined;
+    });
+
+    // Resolve the icon file id too, so the market rows for this item get a
+    // real icon instead of the placeholder.
+    void hydrateIconFileIds(region, [itemId], async (targetRegion, targetId) => {
+      const targetApi = getBlizzardAPIForRegion(targetRegion);
+      const media = await targetApi.getItemMedia(targetId);
+      return media?.assets?.find((asset) => asset.key === 'icon')?.file_data_id;
+    });
 
     return NextResponse.json(data, {
       headers: {

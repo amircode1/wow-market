@@ -2,11 +2,13 @@ import { useQueries, useQuery } from '@tanstack/react-query';
 import { useEffect, useMemo } from 'react';
 import { useRegionStore, useRealmStore } from '@/store';
 import { useAuctionData, useCommoditiesData } from '@/hooks/useApi';
+import { useItemIcons } from '@/hooks/useItemIcons';
 import { useMarketDataCollector } from '@/hooks/useMarketDataCollector';
 import { CacheManager } from '@/lib/database';
 import { blizzardAPI } from '@/lib/blizzard-api';
 import type { Item } from '@/types';
-import type { ItemMarketSummary } from '@/lib/auction-trim';
+import type { ItemMarketSummary, CategorySummary } from '@/lib/auction-trim';
+import type { BlizzardRegion } from '@/config/blizzard';
 
 /**
  * Stable empty collections.
@@ -21,6 +23,8 @@ const EMPTY_SUMMARIES: ItemMarketSummary[] = [];
 const EMPTY_MOVERS: TopMover[] = [];
 const EMPTY_PRICE_MOVERS: PriceMover[] = [];
 const EMPTY_NAMES = new Map<number, string>();
+const EMPTY_CATEGORIES: CategorySummary[] = [];
+const EMPTY_TRADED: TradedItem[] = [];
 
 /** How many movers to show per list. */
 const MOVER_LIMIT = 5;
@@ -41,10 +45,29 @@ function percentChange(current: number, previous: number): number | null {
   return Number.isFinite(change) ? change : null;
 }
 
-export interface DashboardStats { totalItems: number; totalAuctions: number; marketValue: number; activeSellers: number | null; }
+export interface DashboardStats {
+  totalItems: number;
+  totalAuctions: number;
+  marketValue: number;
+  /** Distinct sellers. Blizzard does not expose seller ids on every listing. */
+  activeSellers: number | null;
+  /** Total quantity of all listed units. */
+  totalQuantity: number;
+  /** Number of distinct item categories with listings. */
+  categoryCount: number;
+}
 /** A mover as stored, before the name/icon are resolved for display. */
 export interface PriceMover { id: number; price: number; volume: number; change: number; }
 export interface TopMover extends PriceMover { name: string; icon?: string; }
+/** An item ranked by traded volume. */
+export interface TradedItem {
+  id: number;
+  name: string;
+  marketPrice: number;
+  totalQuantity: number;
+  totalListings: number;
+  quality?: string;
+}
 export interface DashboardData {
   stats: DashboardStats | null;
   topGainers: TopMover[];
@@ -58,6 +81,33 @@ export interface DashboardData {
   hasHistory: boolean;
   isLoading: boolean;
   error: string | null;
+  /** Per-category rollup, computed server-side. */
+  categories: CategorySummary[];
+  /** The most-traded items by quantity. */
+  mostTraded: TradedItem[];
+  /** The most-traded items by number of listings. */
+  mostListed: TradedItem[];
+  /** Server timestamp of the market snapshot currently displayed. */
+  updatedAt: number | null;
+  /**
+   * The selected region.
+   *
+   * The dashboard needs it to look up the realm: the realm is stored per
+   * region, so "is a realm selected?" is
+   * `selectedRealmByRegion[selectedRegion]`.
+   */
+  selectedRegion: BlizzardRegion;
+  /** The selected realm id per region. */
+  selectedRealmByRegion: Record<BlizzardRegion, number | null>;
+  /** The realm id for the selected region, or null when none is selected. */
+  selectedRealmId: number | null;
+  /**
+   * True once the persisted realm selection has been read from storage.
+   *
+   * Until it flips, "no realm" only means "not read yet", so the dashboard
+   * must not show its empty state.
+   */
+  hasHydrated: boolean;
 }
 
 export function useDashboardData(): DashboardData {
@@ -65,6 +115,7 @@ export function useDashboardData(): DashboardData {
   // dashboard whenever any unrelated field changed (e.g. pushing a toast).
   const selectedRegion = useRegionStore((state) => state.selectedRegion);
   const selectedRealmByRegion = useRealmStore((state) => state.selectedRealmByRegion);
+  const hasHydrated = useRealmStore((state) => state.hasHydrated);
   const selectedRealmId = selectedRealmByRegion[selectedRegion];
 
   const auctionsQuery = useAuctionData(selectedRealmId || 0);
@@ -107,7 +158,20 @@ export function useDashboardData(): DashboardData {
       0
     );
     const totalAuctions = summaries.reduce((sum, summary) => sum + summary.totalListings, 0);
-    return { totalItems: summaries.length, totalAuctions, marketValue, activeSellers: null };
+    const totalQuantity = summaries.reduce((sum, summary) => sum + summary.totalQuantity, 0);
+    const categoryCount = new Set(
+      summaries.map((summary) => summary.category ?? 'misc')
+    ).size;
+    return {
+      totalItems: summaries.length,
+      totalAuctions,
+      marketValue,
+      // Blizzard does not expose a seller id on every listing, so a distinct
+      // seller count cannot be computed reliably from the aggregate payload.
+      activeSellers: null,
+      totalQuantity,
+      categoryCount,
+    };
   }, [summaries]);
 
   /**
@@ -159,8 +223,42 @@ export function useDashboardData(): DashboardData {
           totalAuctions: cachedSummary.data.totalAuctions,
           marketValue: cachedSummary.data.marketValue,
           activeSellers: null,
+          totalQuantity: 0,
+          categoryCount: 0,
         }
       : null;
+
+  /**
+   * Items ranked by traded volume (quantity) and by listing count.
+   *
+   * The summaries now carry the item name, so no extra detail request is
+   * needed to label them — the dashboard used to hydrate a dozen items just
+   * to print their names.
+   */
+  const { mostTraded, mostListed } = useMemo(() => {
+    const toTraded = (summary: (typeof summaries)[number]): TradedItem => ({
+      id: summary.id,
+      name: summary.name ?? `Item #${summary.id}`,
+      marketPrice: summary.marketPrice,
+      totalQuantity: summary.totalQuantity,
+      totalListings: summary.totalListings,
+      quality: summary.quality,
+    });
+
+    const byQuantity = summaries
+      .filter((summary) => summary.totalQuantity > 0 && summary.marketPrice > 0)
+      .sort((a, b) => b.totalQuantity - a.totalQuantity)
+      .slice(0, 10)
+      .map(toTraded);
+
+    const byListings = summaries
+      .filter((summary) => summary.totalListings > 0 && summary.marketPrice > 0)
+      .sort((a, b) => b.totalListings - a.totalListings)
+      .slice(0, 10)
+      .map(toTraded);
+
+    return { mostTraded: byQuantity, mostListed: byListings };
+  }, [summaries]);
 
   /** item id -> { marketPrice, volume }, derived from the server summaries. */
   const grouped = useMemo(() => {
@@ -206,7 +304,13 @@ export function useDashboardData(): DashboardData {
     queryFn: async () => {
       if (!selectedRealmId) return { gainers: [], losers: [], hasHistory: false };
 
-      const snapshotsByItem = await CacheManager.getLatestSnapshotsByItem(selectedRealmId);
+      // The scope has to match the market the dashboard is showing, or a
+      // realm price would be compared against a region-wide commodity price.
+      const scope = `${selectedRegion}:realm:${selectedRealmId}`;
+      const snapshotsByItem = await CacheManager.getLatestSnapshotsByItem(
+        selectedRealmId,
+        scope
+      );
       let itemsWithHistory = 0;
 
       const movers = [...grouped.entries()].flatMap(([id, value]) => {
@@ -285,6 +389,28 @@ export function useDashboardData(): DashboardData {
     return map;
   }, [itemCandidates, itemQueries]);
 
+  /**
+   * The icons for the items shown in the movers and trending widgets.
+   *
+   * The render service keys its images by *file* id, not by item id, so an
+   * icon URL cannot be built from the item id alone — the old code did
+   * exactly that and every widget rendered the placeholder. The summaries
+   * carry the file id once the background crawl has resolved it; the rest are
+   * fetched in one batch request.
+   */
+  const iconFileIds = useMemo(() => {
+    const map = new Map<number, number>();
+    for (const summary of summaries) {
+      if (summary.fileDataId) map.set(summary.id, summary.fileDataId);
+    }
+    return map;
+  }, [summaries]);
+
+  const iconUrls = useItemIcons(
+    useMemo(() => itemCandidates.map((item) => item.id), [itemCandidates]),
+    iconFileIds
+  );
+
   const trending = useMemo(
     () =>
       trendingCandidates.map((item) => ({
@@ -293,9 +419,9 @@ export function useDashboardData(): DashboardData {
         price: item.price,
         change: 0,
         volume: item.volume,
-        icon: blizzardAPI.getItemIconUrl(item.id),
+        icon: iconUrls[String(item.id)] ?? blizzardAPI.getItemIconUrl(item.id),
       })),
-    [trendingCandidates, itemNames]
+    [trendingCandidates, itemNames, iconUrls]
   );
 
   const withNames = useMemo(() => {
@@ -305,14 +431,14 @@ export function useDashboardData(): DashboardData {
       items.map((item) => ({
         ...item,
         name: itemNames.get(item.id) ?? `Item #${item.id}`,
-        icon: blizzardAPI.getItemIconUrl(item.id),
+        icon: iconUrls[String(item.id)] ?? blizzardAPI.getItemIconUrl(item.id),
       }));
 
     return {
       topGainers: decorate(moversQuery.data?.gainers ?? EMPTY_PRICE_MOVERS),
       topLosers: decorate(moversQuery.data?.losers ?? EMPTY_PRICE_MOVERS),
     };
-  }, [itemNames, moversQuery.data?.gainers, moversQuery.data?.losers]);
+  }, [itemNames, iconUrls, moversQuery.data?.gainers, moversQuery.data?.losers]);
 
   return {
     stats: displayStats,
@@ -322,5 +448,13 @@ export function useDashboardData(): DashboardData {
     hasHistory: moversQuery.data?.hasHistory ?? false,
     isLoading: hasRealm && (auctionsQuery.isLoading || moversQuery.isLoading),
     error: hasRealm ? ((auctionsQuery.error as Error | null)?.message ?? null) : null,
+    categories: hasRealm ? (auctionsQuery.data?.categories ?? EMPTY_CATEGORIES) : EMPTY_CATEGORIES,
+    mostTraded: hasRealm ? mostTraded : EMPTY_TRADED,
+    mostListed: hasRealm ? mostListed : EMPTY_TRADED,
+    updatedAt: auctionsQuery.data?.generatedAt ?? null,
+    selectedRegion,
+    selectedRealmByRegion,
+    selectedRealmId: selectedRealmId ?? null,
+    hasHydrated,
   };
 }

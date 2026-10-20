@@ -38,25 +38,19 @@ function HeaderSearch({ onNavigate }: { onNavigate?: () => void }) {
 
 export function Header() {
   const [isMenuOpen, setIsMenuOpen] = useState(false);
-  const { theme, setTheme } = useTheme();
+  const { theme, toggleTheme } = useTheme();
   const pathname = usePathname();
 
   const navigation = [
     { name: 'Home', href: '/' },
     { name: 'Items', href: '/items' },
+    { name: 'Compare', href: '/compare' },
+    { name: 'Calculator', href: '/calculator' },
+    { name: 'Analytics', href: '/analytics' },
     { name: 'Watchlist', href: '/watchlist' },
+    { name: 'Alerts', href: '/alerts' },
     { name: 'Realms', href: '/realms' },
   ];
-
-  const toggleTheme = () => {
-    if (theme === 'dark') {
-      setTheme('light');
-    } else if (theme === 'light') {
-      setTheme('system');
-    } else {
-      setTheme('dark');
-    }
-  };
 
   const getThemeIcon = () => {
     switch (theme) {

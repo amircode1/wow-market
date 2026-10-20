@@ -1,7 +1,8 @@
 ---
-mode: agent
+name: wow-market-tracker-prd
+description: wow_market_tracker_prd
+disable-model-invocation: true
 ---
-
 # **Product Requirements Document: WoW Market Tracker**
 ## **Complete Frontend Application**
 

@@ -274,36 +274,10 @@ export function useRecentItems() {
   };
 }
 
-// Theme management
-export function useTheme() {
-  const [theme, setTheme] = useLocalStorage<'dark' | 'light' | 'system'>('theme', 'dark');
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    
-    const root = window.document.documentElement;
-    
-    if (theme === 'system') {
-      const systemTheme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-      root.classList.remove('light', 'dark');
-      root.classList.add(systemTheme);
-    } else {
-      root.classList.remove('light', 'dark');
-      root.classList.add(theme);
-    }
-  }, [theme]);
-
-  const toggleTheme = useCallback(() => {
-    setTheme(prev => {
-      if (prev === 'dark') return 'light';
-      if (prev === 'light') return 'system';
-      return 'dark';
-    });
-  }, [setTheme]);
-
-  return {
-    theme,
-    setTheme,
-    toggleTheme,
-  };
-}
+// Theme management lives in `components/providers/ThemeProvider.tsx`.
+//
+// An earlier version kept a second `useTheme` here that wrote the same
+// `theme` localStorage key. Two writers on one key meant the provider and
+// this hook fought each other over the value, and the applied class could
+// disagree with the stored preference. The provider is the single source of
+// truth.

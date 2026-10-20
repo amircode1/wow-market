@@ -1,6 +1,5 @@
 import { useQuery, useMutation, useQueryClient, useInfiniteQuery } from '@tanstack/react-query';
 import { useMemo } from 'react';
-import { blizzardAPI } from '@/lib/blizzard-api';
 import { CacheManager } from '@/lib/database';
 import { useRegionStore, useRealmStore } from '@/store';
 import { getAuctionUnitPrice, makePriceSnapshot } from '@/lib/market-data';
@@ -289,22 +288,118 @@ export function useRecipe(recipeId: number) {
 }
 
 // Price History
-export function usePriceHistory(itemId: number, realmId: number, limit?: number) {
+/**
+ * The price history for an item, merged from two sources.
+ *
+ * 1. **The server store** — the background collector writes a snapshot for
+ *    every listed item every 15 minutes, and that history is shared by all
+ *    visitors and survives a browser cache clear. It is the source of truth
+ *    for the long-term series.
+ * 2. **The browser store** — IndexedDB, written by the client-side
+ *    collector. It is fresher (it updates on every page view, not every 15
+ *    minutes) and covers the realm the visitor is actually looking at, so it
+ *    is merged in as well.
+ *
+ * The two are merged on `timestamp`, so a point that exists in both is kept
+ * once. When they disagree on the price, the browser's copy wins: it is the
+ * more recent observation of the same instant.
+ *
+ * `source` selects which market the series belongs to. The two are stored
+ * separately on the server because a realm's gear and the region-wide trade
+ * goods are different markets with different prices.
+ */
+export function usePriceHistory(
+  itemId: number,
+  realmId: number,
+  limit?: number,
+  source: 'realm' | 'commodities' = 'realm'
+) {
+  const { selectedRegion } = useRegionStore();
+
+  // The scope is the market the series belongs to. It has to match the
+  // server's scope exactly, otherwise the two histories would never be
+  // merged and the chart would only ever show one of them.
+  const scope = source === 'commodities'
+    ? `${selectedRegion}:commodities`
+    : `${selectedRegion}:realm:${realmId}`;
+
   return useQuery({
-    queryKey: queryKeys.priceHistory(itemId, realmId),
+    queryKey: [...queryKeys.priceHistory(itemId, realmId), scope],
     queryFn: async () => {
-      try {
-        return await CacheManager.getPriceHistory(itemId, realmId, limit);
-      } catch {
-        return [];
-      }
+      // The browser store is keyed by realm id and scope, so a visitor who
+      // switches region or realm does not get a series stitched together
+      // from two different markets.
+      const local = await CacheManager.getPriceHistory(itemId, realmId, limit, scope).catch(() => []);
+
+      // The server store is the important one, but a failure there must not
+      // wipe out the local history — so it degrades to an empty list.
+      const remote = await fetchServerHistory(itemId, realmId, limit, source, selectedRegion);
+
+      return mergeSnapshots(local, remote, limit);
     },
-    enabled: !!itemId && !!realmId,
+    // The commodities house is region-wide, so its history exists even when
+    // no realm has been selected. The realm house obviously needs a realm.
+    enabled: !!itemId && (source === 'commodities' || !!realmId),
     // Deliberately short. This reads a local IndexedDB store that the market
     // collector writes to continuously, so a long staleTime just means a chart
     // that stays empty long after its data exists.
     staleTime: 5 * 1000,
   });
+}
+
+/**
+ * Fetches the server-side history for an item.
+ *
+ * The endpoint is optional infrastructure: on a platform without a
+ * persistent filesystem (serverless) it answers with an empty list, and on
+ * a network error we simply fall back to whatever the browser has.
+ */
+async function fetchServerHistory(
+  itemId: number,
+  realmId: number,
+  limit: number | undefined,
+  source: 'realm' | 'commodities',
+  region: string
+): Promise<PriceSnapshot[]> {
+  try {
+    const params = new URLSearchParams({
+      realmId: String(realmId),
+      source,
+      region,
+      limit: String(limit ?? 1000),
+    });
+    const response = await fetch(`/api/blizzard/history/${itemId}?${params.toString()}`);
+    if (!response.ok) return [];
+
+    const payload = (await response.json()) as { snapshots?: PriceSnapshot[] };
+    return Array.isArray(payload.snapshots) ? payload.snapshots : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Merges two snapshot lists, newest first, one entry per timestamp.
+ *
+ * The first list wins on a timestamp collision, so the caller must pass the
+ * preferred source first.
+ */
+function mergeSnapshots(
+  preferred: PriceSnapshot[],
+  secondary: PriceSnapshot[],
+  limit?: number
+): PriceSnapshot[] {
+  const byTimestamp = new Map<number, PriceSnapshot>();
+
+  for (const snapshot of secondary) {
+    if (Number.isFinite(snapshot.timestamp)) byTimestamp.set(snapshot.timestamp, snapshot);
+  }
+  for (const snapshot of preferred) {
+    if (Number.isFinite(snapshot.timestamp)) byTimestamp.set(snapshot.timestamp, snapshot);
+  }
+
+  const merged = [...byTimestamp.values()].sort((a, b) => b.timestamp - a.timestamp);
+  return limit ? merged.slice(0, limit) : merged;
 }
 // Item Prices from Auction House (uses cached auction data)
 export function useItemPrices(itemId: number) {
@@ -322,7 +417,7 @@ export function useItemPrices(itemId: number) {
     data: commodities,
     isLoading: commoditiesLoading,
     error: commoditiesError,
-  } = useCommoditiesData(Boolean(selectedRealmId));
+  } = useCommoditiesData();
 
   // Derive prices directly from the latest auction query data. A nested
   // useQuery here used to keep a separate 5-minute cache, so a refreshed
@@ -331,7 +426,10 @@ export function useItemPrices(itemId: number) {
   // Both sources now arrive pre-aggregated per item, so this is a map lookup
   // instead of a filter over hundreds of thousands of listings.
   const prices = useMemo<ItemPrices | null>(() => {
-    const fromSummary = (summary: ItemMarketSummary | undefined): ItemPrices | null => {
+    const fromSummary = (
+      summary: ItemMarketSummary | undefined,
+      source: 'commodities' | 'realm'
+    ): ItemPrices | null => {
       if (!summary || !Number.isFinite(summary.minPrice) || summary.minPrice <= 0) return null;
       return {
         minPrice: summary.minPrice,
@@ -341,18 +439,18 @@ export function useItemPrices(itemId: number) {
         marketPrice: summary.marketPrice,
         totalListings: summary.totalListings,
         totalQuantity: summary.totalQuantity,
-        source: selectedRealmId ? 'realm' : 'commodities',
+        source,
       };
     };
 
     // Prefer commodities when available (trade goods are region-wide).
     const commodity = commodities?.summaries?.find((entry) => entry.id === itemId);
-    if (commodity) return fromSummary(commodity);
+    if (commodity) return fromSummary(commodity, 'commodities');
 
     const realm = selectedRealmId
       ? auctionHouse?.summaries?.find((entry) => entry.id === itemId)
       : undefined;
-    return fromSummary(realm);
+    return fromSummary(realm, 'realm');
   }, [auctionHouse, commodities, itemId, selectedRealmId]);
 
   return {
@@ -360,6 +458,62 @@ export function useItemPrices(itemId: number) {
     isLoading: auctionsLoading || commoditiesLoading,
     error: auctionsError || commoditiesError || null,
   };
+}
+
+/**
+ * Individual listings for one item.
+ *
+ * Backed by `/api/blizzard/listings/[realmId]/[itemId]`, which returns the raw
+ * listings rather than the per-item aggregates the market endpoints provide.
+ * The item detail page needs them for the sellers table and the market-depth
+ * histogram.
+ */
+export interface ItemListing {
+  id: number;
+  unitPrice: number;
+  buyout: number;
+  quantity: number;
+  timeLeft: 'SHORT' | 'MEDIUM' | 'LONG' | 'VERY_LONG' | null;
+  owner: string | null;
+}
+
+export interface ItemListingsResponse {
+  itemId: number;
+  source: 'realm' | 'commodities';
+  realmId: number | null;
+  totalListings: number;
+  listings: ItemListing[];
+  truncated: boolean;
+}
+
+export function useItemListings(itemId: number, source: 'realm' | 'commodities' = 'realm') {
+  const { selectedRegion } = useRegionStore();
+  const { selectedRealmByRegion } = useRealmStore();
+  const selectedRealmId = selectedRealmByRegion[selectedRegion] ?? null;
+
+  return useQuery({
+    queryKey: ['item-listings', itemId, source, selectedRealmId, selectedRegion],
+    queryFn: async () => {
+      if (source === 'realm' && !selectedRealmId) {
+        return {
+          itemId,
+          source,
+          realmId: null,
+          totalListings: 0,
+          listings: [],
+          truncated: false,
+        } as ItemListingsResponse;
+      }
+      const realmSegment = source === 'realm' ? selectedRealmId : 0;
+      const response = await fetch(
+        `/api/blizzard/listings/${realmSegment}/${itemId}?region=${selectedRegion}&source=${source}`
+      );
+      if (!response.ok) throw new Error('Failed to fetch item listings');
+      return response.json() as Promise<ItemListingsResponse>;
+    },
+    enabled: !!itemId && (source === 'commodities' || !!selectedRealmId),
+    staleTime: 5 * 60 * 1000,
+  });
 }
 
 // Mutations
@@ -392,12 +546,26 @@ export function useCacheAuctions() {
 }
 
 // Utility hooks
-export function useItemIcon(itemId: number) {
-  return blizzardAPI.getItemIconUrl(itemId);
+/**
+ * The icon URL for a single item.
+ *
+ * The render service keys its images by *file* id, not by item id, so the URL
+ * cannot be built from the item id — that always produced the placeholder.
+ * The item's media asset carries the real URL, which this hook resolves.
+ */
+export function useItemIcon(itemId: number): string | undefined {
+  const { data: media } = useItemMedia(itemId);
+  return (
+    media?.assets?.find((asset) => asset.key.toLowerCase() === 'icon')?.value ??
+    media?.assets?.[0]?.value
+  );
 }
 
-export function useItemIconHighRes(itemId: number) {
-  return blizzardAPI.getItemIconUrlHighRes(itemId);
+/** The high-resolution variant of the same icon. */
+export function useItemIconHighRes(itemId: number): string | undefined {
+  const icon = useItemIcon(itemId);
+  if (!icon) return undefined;
+  return icon.replace('/icons/56/', '/icons/256/');
 }
 
 // Prefetch utilities

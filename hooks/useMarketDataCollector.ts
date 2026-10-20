@@ -20,6 +20,14 @@ interface MarketDataCollectorOptions {
    * detail panel showed a live price.
    */
   commodities?: ItemMarketSummary[];
+  /**
+   * The market region, e.g. `us`.
+   *
+   * Part of the snapshot scope: the EU market and the US market are not the
+   * same market, and a visitor who switches region must not get a series
+   * stitched together from both.
+   */
+  region?: string;
   enabled?: boolean;
 }
 
@@ -44,6 +52,7 @@ export function useMarketDataCollector({
   realmId,
   auctions,
   commodities = EMPTY_SUMMARIES,
+  region = 'us',
   enabled = true,
 }: MarketDataCollectorOptions): MarketDataCollectorState {
   const queryClient = useQueryClient();
@@ -62,6 +71,7 @@ export function useMarketDataCollector({
 
     let cancelled = false;
     const currentRealmId = realmId;
+    const currentRegion = region;
     const timestamp = Date.now();
     const previousTimestamp = lastCollectedRef.current;
 
@@ -78,17 +88,23 @@ export function useMarketDataCollector({
           grouped.set(itemId, itemAuctions);
         }
 
-        // Keyed by item id so a realm listing and a commodities listing for the
-        // same item collapse into one snapshot instead of two competing points.
-        const snapshotsByItem = new Map<number, PriceSnapshot>();
+        // Keyed by item id *and scope* so a realm listing and a commodities
+        // listing for the same item stay two separate series instead of
+        // competing points on one chart. They are different markets with
+        // different prices, and mixing them would draw a line that never
+        // existed.
+        const snapshotsByItem = new Map<string, PriceSnapshot>();
+        const realmScope = `${currentRegion}:realm:${currentRealmId}`;
+        const commodityScope = `${currentRegion}:commodities`;
 
         for (const [itemId, itemAuctions] of grouped) {
           const prices = calculateItemPrices(itemAuctions, 'realm');
           if (!prices) continue;
-          snapshotsByItem.set(itemId, {
-            id: `${itemId}-${currentRealmId}-${timestamp}`,
+          snapshotsByItem.set(`${realmScope}:${itemId}`, {
+            id: `${itemId}-${realmScope}-${timestamp}`,
             itemId,
             realmId: currentRealmId,
+            scope: realmScope,
             timestamp,
             minBuyout: prices.minPrice,
             maxBuyout: prices.maxPrice,
@@ -108,10 +124,11 @@ export function useMarketDataCollector({
         // consistent with the price shown in the item detail panel.
         for (const summary of commodities) {
           if (!summary?.id || !(summary.minPrice > 0)) continue;
-          snapshotsByItem.set(summary.id, {
-            id: `${summary.id}-${currentRealmId}-${timestamp}`,
+          snapshotsByItem.set(`${commodityScope}:${summary.id}`, {
+            id: `${summary.id}-${commodityScope}-${timestamp}`,
             itemId: summary.id,
             realmId: currentRealmId,
+            scope: commodityScope,
             timestamp,
             minBuyout: summary.minPrice,
             maxBuyout: summary.maxPrice,
@@ -163,7 +180,7 @@ export function useMarketDataCollector({
     return () => {
       cancelled = true;
     };
-  }, [auctions, commodities, enabled, queryClient, realmId]);
+  }, [auctions, commodities, enabled, queryClient, realmId, region]);
 
   return state;
 }

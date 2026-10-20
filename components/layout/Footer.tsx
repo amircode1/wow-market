@@ -29,13 +29,29 @@ export function Footer() {
                 </Link>
               </li>
               <li>
+                <Link href="/compare" className="text-text-secondary hover:text-primary transition-colors">
+                  Compare Items
+                </Link>
+              </li>
+              <li>
+                <Link href="/calculator" className="text-text-secondary hover:text-primary transition-colors">
+                  Profit Calculator
+                </Link>
+              </li>
+              <li>
+                <Link href="/analytics" className="text-text-secondary hover:text-primary transition-colors">
+                  Market Analytics
+                </Link>
+              </li>
+              <li>
                 <Link href="/watchlist" className="text-text-secondary hover:text-primary transition-colors">
                   Watchlist
                 </Link>
               </li>
               <li>
-              </li>
-              <li>
+                <Link href="/alerts" className="text-text-secondary hover:text-primary transition-colors">
+                  Price Alerts
+                </Link>
               </li>
             </ul>
           </div>

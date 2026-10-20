@@ -1,4 +1,6 @@
 import type { Auction, AuctionHouse, Modifier } from '@/types';
+import { categorizeItem, type ItemCategory } from '@/lib/item-categories';
+import { getCachedIconFileId, getCachedItemMeta } from '@/lib/item-meta-cache';
 
 /**
  * Auction payload trimming.
@@ -91,10 +93,57 @@ export interface ItemMarketSummary {
   maxPrice: number;
   totalListings: number;
   totalQuantity: number;
+  /**
+   * Item metadata lifted from the listing's embedded item object.
+   *
+   * Blizzard repeats the *entire* item object on every single listing. We
+   * used to throw it away wholesale, which forced the client to fire one
+   * detail request per item just to learn its name — the dashboard alone
+   * issued a dozen of those per refresh. Hoisting the handful of fields the
+   * UI actually renders removes that N+1 entirely.
+   */
+  name?: string;
+  quality?: string;
+  itemClass?: string;
+  itemSubclass?: string;
+  itemClassId?: number;
+  itemLevel?: number;
+  requiredLevel?: number;
+  isStackable?: boolean;
+  maxCount?: number;
+  category?: ItemCategory;
+  /** Bind type ("Binds when picked up", "BoE", …) when the item exposes one. */
+  binding?: string;
+  /** Vendor sell price in copper — the baseline for "is this overpriced?". */
+  vendorPrice?: number;
+  /**
+   * The render service's file id for this item's icon.
+   *
+   * The icon URL is keyed by the file id rather than the item id, so a list
+   * cannot build the URL itself without a media lookup.
+   */
+  fileDataId?: number;
+}
+
+/** Per-category rollup, computed server-side alongside the summaries. */
+export interface CategorySummary {
+  category: ItemCategory;
+  itemCount: number;
+  totalListings: number;
+  totalQuantity: number;
+  /** Quantity-weighted mean unit price across the category, in copper. */
+  avgPrice: number;
+  marketValue: number;
+  minPrice: number;
+  maxPrice: number;
 }
 
 export interface SummarizedMarket {
   summaries: ItemMarketSummary[];
+  /** Present when the source could supply item metadata for the rollup. */
+  categories?: CategorySummary[];
+  /** Server timestamp, so the client can show "updated N minutes ago". */
+  generatedAt?: number;
 }
 
 function unitPriceOf(auction: Auction, source: 'commodities' | 'realm'): number | null {
@@ -116,68 +165,221 @@ interface Accumulator {
   weightedSum: number;
   totalQuantity: number;
   totalListings: number;
+   /** First-seen metadata for the item, carried through to the summary. */
+   meta?: ItemMeta;
+}
+
+/**
+  * The item metadata a listing's embedded item object carries.
+  *
+  * Extracted once per item (not per listing) and attached to the summary.
+  */
+interface ItemMeta {
+   name?: string;
+   quality?: string;
+   itemClass?: string;
+   itemSubclass?: string;
+   itemClassId?: number;
+   itemLevel?: number;
+   requiredLevel?: number;
+   isStackable?: boolean;
+   maxCount?: number;
+   binding?: string;
+   vendorPrice?: number;
+}
+
+/**
+  * Pulls display metadata for an item.
+  *
+  * The auction payload no longer embeds the item object — a listing carries
+  * only `{ id, context, bonus_lists, modifiers }` — so the metadata comes
+  * from the shared item-meta cache instead. The cache is populated in the
+  * background by `scheduleMetadataHydration`, so this returns `undefined`
+  * for items that have not been resolved yet.
+  */
+function extractItemMeta(auction: Auction, region: string): ItemMeta | undefined {
+   const itemId = auction?.item?.id;
+   if (!itemId) return undefined;
+
+   const cached = getCachedItemMeta(region, itemId);
+   if (!cached || !cached.name) return undefined;
+
+   const meta: ItemMeta = { name: cached.name };
+   if (cached.quality) meta.quality = cached.quality;
+   if (cached.itemClass) meta.itemClass = cached.itemClass;
+   if (cached.itemClassId !== undefined) meta.itemClassId = cached.itemClassId;
+   if (cached.itemSubclass) meta.itemSubclass = cached.itemSubclass;
+   if (cached.itemLevel !== undefined) meta.itemLevel = cached.itemLevel;
+   if (cached.requiredLevel !== undefined) meta.requiredLevel = cached.requiredLevel;
+   if (cached.isStackable !== undefined) meta.isStackable = cached.isStackable;
+   if (cached.maxCount !== undefined) meta.maxCount = cached.maxCount;
+   if (cached.binding) meta.binding = cached.binding;
+   if (cached.vendorPrice !== undefined) meta.vendorPrice = cached.vendorPrice;
+
+   return meta;
 }
 
 export function summarizeAuctions(
-  auctions: Auction[] | undefined,
-  source: 'commodities' | 'realm'
+   auctions: Auction[] | undefined,
+   source: 'commodities' | 'realm',
+   region = 'us'
 ): ItemMarketSummary[] {
-  const grouped = new Map<number, Accumulator>();
+   const grouped = new Map<number, Accumulator>();
 
-  for (const auction of auctions ?? []) {
-    const itemId = auction?.item?.id;
-    if (!itemId) continue;
+   for (const auction of auctions ?? []) {
+     const itemId = auction?.item?.id;
+     if (!itemId) continue;
 
-    const unitPrice = unitPriceOf(auction, source);
-    if (unitPrice === null) continue;
+     const unitPrice = unitPriceOf(auction, source);
+     if (unitPrice === null) continue;
 
-    const quantity =
-      typeof auction.quantity === 'number' && auction.quantity > 0 ? auction.quantity : 1;
+     const quantity =
+       typeof auction.quantity === 'number' && auction.quantity > 0 ? auction.quantity : 1;
 
-    let entry = grouped.get(itemId);
-    if (!entry) {
-      entry = { prices: [], weightedSum: 0, totalQuantity: 0, totalListings: 0 };
-      grouped.set(itemId, entry);
-    }
+     let entry = grouped.get(itemId);
+     if (!entry) {
+       entry = { prices: [], weightedSum: 0, totalQuantity: 0, totalListings: 0 };
+       grouped.set(itemId, entry);
+     }
 
-    entry.prices.push(unitPrice);
-    entry.weightedSum += unitPrice * quantity;
-    entry.totalQuantity += quantity;
-    entry.totalListings += 1;
-  }
+     entry.prices.push(unitPrice);
+     entry.weightedSum += unitPrice * quantity;
+     entry.totalQuantity += quantity;
+     entry.totalListings += 1;
+     // Keep the first metadata blob we see. Every listing for an item repeats
+     // the same object, so the first one is representative.
+     if (!entry.meta) {
+       const meta = extractItemMeta(auction, region);
+       if (meta) entry.meta = meta;
+     }
+   }
 
-  const summaries: ItemMarketSummary[] = [];
-  for (const [id, entry] of grouped) {
-    if (entry.prices.length === 0) continue;
+   const summaries: ItemMarketSummary[] = [];
+   for (const [id, entry] of grouped) {
+     if (entry.prices.length === 0) continue;
 
-    entry.prices.sort((a, b) => a - b);
-    const minPrice = entry.prices[0];
+     entry.prices.sort((a, b) => a - b);
+     const minPrice = entry.prices[0];
 
-    summaries.push({
-      id,
-      minPrice,
-      // Market price = cheapest live listing, not the weighted mean. See the
-      // note on ItemMarketSummary.marketPrice.
-      marketPrice: minPrice,
-      avgPrice: entry.totalQuantity > 0 ? entry.weightedSum / entry.totalQuantity : minPrice,
-      medianPrice: entry.prices[Math.floor(entry.prices.length / 2)],
-      maxPrice: entry.prices[entry.prices.length - 1],
-      totalListings: entry.totalListings,
-      totalQuantity: entry.totalQuantity,
-    });
-  }
+     const summary: ItemMarketSummary = {
+       id,
+       minPrice,
+       // Market price = cheapest live listing, not the weighted mean. See the
+       // note on ItemMarketSummary.marketPrice.
+       marketPrice: minPrice,
+       avgPrice: entry.totalQuantity > 0 ? entry.weightedSum / entry.totalQuantity : minPrice,
+       medianPrice: entry.prices[Math.floor(entry.prices.length / 2)],
+       maxPrice: entry.prices[entry.prices.length - 1],
+       totalListings: entry.totalListings,
+       totalQuantity: entry.totalQuantity,
+     };
 
-  return summaries;
+     const meta = entry.meta;
+     if (meta) {
+       summary.name = meta.name;
+       summary.quality = meta.quality;
+       summary.itemClass = meta.itemClass;
+       summary.itemSubclass = meta.itemSubclass;
+       summary.itemClassId = meta.itemClassId;
+       summary.itemLevel = meta.itemLevel;
+       summary.requiredLevel = meta.requiredLevel;
+       summary.isStackable = meta.isStackable;
+       summary.maxCount = meta.maxCount;
+       summary.binding = meta.binding;
+       summary.vendorPrice = meta.vendorPrice;
+       summary.category = categorizeItem(
+         meta.itemClass ? { id: meta.itemClassId, name: meta.itemClass } : undefined,
+         meta.itemSubclass ? { name: meta.itemSubclass } : undefined
+       );
+     }
+
+     // The icon file id lives in its own cache, because resolving an icon
+     // costs a second upstream request per item.
+     const fileDataId = getCachedIconFileId(region, id);
+     if (fileDataId) summary.fileDataId = fileDataId;
+
+     summaries.push(summary);
+   }
+
+   return summaries;
+}
+
+/**
+  * Rolls the per-item summaries up into one row per market category.
+  *
+  * The dashboard's category grid and heatmap need this; computing it on the
+  * client would mean walking thousands of summaries on every render for no
+  * reason when the server already has them all in hand.
+  */
+export function summarizeCategories(summaries: ItemMarketSummary[]): CategorySummary[] {
+   const grouped = new Map<ItemCategory, {
+     itemCount: number;
+     totalListings: number;
+     totalQuantity: number;
+     weightedSum: number;
+     marketValue: number;
+     minPrice: number;
+     maxPrice: number;
+   }>();
+
+   for (const summary of summaries) {
+     const category = summary.category ?? 'misc';
+     let entry = grouped.get(category);
+     if (!entry) {
+       entry = {
+         itemCount: 0,
+         totalListings: 0,
+         totalQuantity: 0,
+         weightedSum: 0,
+         marketValue: 0,
+         minPrice: Number.POSITIVE_INFINITY,
+         maxPrice: 0,
+       };
+       grouped.set(category, entry);
+     }
+
+     entry.itemCount += 1;
+     entry.totalListings += summary.totalListings;
+     entry.totalQuantity += summary.totalQuantity;
+     entry.weightedSum += summary.avgPrice * summary.totalQuantity;
+     entry.marketValue += summary.marketPrice * summary.totalQuantity;
+     entry.minPrice = Math.min(entry.minPrice, summary.minPrice);
+     entry.maxPrice = Math.max(entry.maxPrice, summary.maxPrice);
+   }
+
+   const result: CategorySummary[] = [];
+   for (const [category, entry] of grouped) {
+     if (entry.itemCount === 0) continue;
+     result.push({
+       category,
+       itemCount: entry.itemCount,
+       totalListings: entry.totalListings,
+       totalQuantity: entry.totalQuantity,
+       avgPrice: entry.totalQuantity > 0 ? entry.weightedSum / entry.totalQuantity : 0,
+       marketValue: entry.marketValue,
+       minPrice: Number.isFinite(entry.minPrice) ? entry.minPrice : 0,
+       maxPrice: entry.maxPrice,
+     });
+   }
+
+   // Largest market first — that is the order the dashboard renders.
+   return result.sort((a, b) => b.marketValue - a.marketValue);
 }
 
 /** Summarizes a realm auction house. */
-export function summarizeAuctionHouse(house: AuctionHouse | null | undefined): SummarizedMarket {
-  return { summaries: summarizeAuctions(house?.auctions, 'realm') };
+export function summarizeAuctionHouse(
+   house: AuctionHouse | null | undefined,
+   region = 'us'
+): SummarizedMarket {
+   const summaries = summarizeAuctions(house?.auctions, 'realm', region);
+   return { summaries, categories: summarizeCategories(summaries), generatedAt: Date.now() };
 }
 
 /** Summarizes a commodities response. */
 export function summarizeCommodities(
-  data: { auctions?: Auction[] } | null | undefined
+   data: { auctions?: Auction[] } | null | undefined,
+   region = 'us'
 ): SummarizedMarket {
-  return { summaries: summarizeAuctions(data?.auctions, 'commodities') };
+   const summaries = summarizeAuctions(data?.auctions, 'commodities', region);
+   return { summaries, categories: summarizeCategories(summaries), generatedAt: Date.now() };
 }

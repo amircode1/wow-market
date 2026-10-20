@@ -1,7 +1,7 @@
 'use client';
 
 import * as React from 'react';
-import { BarChart3 } from 'lucide-react';
+import { BarChart3, Clock, Coins, Layers, Package, Radio } from 'lucide-react';
 import { DashboardPriceChart } from '@/components/dashboard/DashboardPriceChart';
 import { Button } from '@/components/ui/button';
 import { ItemSearchBox } from '@/components/items/ItemSearchBox';
@@ -13,10 +13,13 @@ import { ChartWidget } from '@/components/dashboard/ChartWidget';
 import { TopMoversCard } from '@/components/dashboard/TopMoversCard';
 import { TrendingWidget } from '@/components/dashboard/TrendingWidget';
 import { AlertBanner, type Alert } from '@/components/dashboard/AlertBanner';
+import { MarketCategories, MarketHeatmap } from '@/components/market/categories/MarketCategories';
+import { MostTraded } from '@/components/market/MostTraded';
 import { useDashboardState } from '@/hooks/useDashboardState';
 import { useItemDetails, useItemPrices } from '@/hooks/useApi';
 import { ItemDetailPanel } from '@/components/dashboard/ItemDetailPanel';
 import { GoldAmount } from '@/components/ui/GoldAmount';
+import { formatRelativeTime } from '@/lib/utils';
 
 /**
  * Hoisted so the memoized children below see identical props on every render.
@@ -26,6 +29,11 @@ import { GoldAmount } from '@/components/ui/GoldAmount';
  * their `React.memo` and re-rendered the whole dashboard on every price tick.
  */
 const STAT_ICON = <BarChart3 className="h-4 w-4" />;
+const ITEMS_ICON = <Package className="h-4 w-4" />;
+const AUCTIONS_ICON = <Layers className="h-4 w-4" />;
+const VALUE_ICON = <Coins className="h-4 w-4" />;
+const VOLUME_ICON = <Radio className="h-4 w-4" />;
+const UPDATED_ICON = <Clock className="h-4 w-4" />;
 const GAINERS_FOOTER = (
   <Button variant="outline" className="w-full" asChild>
     <a href="/items?filter=gainers">View All Gainers</a>
@@ -64,14 +72,14 @@ export default function HomePage() {
   const dashboard = useDashboardState();
 
   const alerts = React.useMemo(() => {
-    if (!dashboard.selectedRealmByRegion[dashboard.selectedRegion]) {
+    if (dashboard.hasHydrated && !dashboard.selectedRealmByRegion[dashboard.selectedRegion]) {
       return REALM_REQUIRED_ALERT;
     }
     if (dashboard.error) {
       return MARKET_ERROR_ALERT.map((alert) => ({ ...alert, message: dashboard.error! }));
     }
     return NO_ALERTS;
-  }, [dashboard.selectedRealmByRegion, dashboard.selectedRegion, dashboard.error]);
+  }, [dashboard.hasHydrated, dashboard.selectedRealmByRegion, dashboard.selectedRegion, dashboard.error]);
 
   return (
     <DashboardLayout
@@ -134,7 +142,7 @@ export default function HomePage() {
     >
       <DashboardCenter>
         <div className="space-y-6">
-          {!dashboard.selectedRealmByRegion[dashboard.selectedRegion] && (
+          {dashboard.hasHydrated && !dashboard.selectedRealmByRegion[dashboard.selectedRegion] && (
             <div className="rounded-lg border border-warning/30 bg-warning/10 p-4 text-sm text-warning">
               Select a realm from the header to load live Blizzard Auction House data.
             </div>
@@ -142,42 +150,81 @@ export default function HomePage() {
           {/* Alerts */}
           <AlertBanner alerts={alerts} />
 
+          {/* Hero */}
+          <div className="rounded-lg border bg-surface p-4">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h2 className="text-lg font-semibold">Market Overview</h2>
+                <p className="text-sm text-text-secondary">
+                  {dashboard.selectedRealmByRegion[dashboard.selectedRegion]
+                    ? 'Live auction house data for the selected realm.'
+                    : 'Select a realm to load live auction house data.'}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 text-sm">
+                <span className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs">
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      dashboard.selectedRealmByRegion[dashboard.selectedRegion]
+                        ? 'bg-success'
+                        : 'bg-text-tertiary'
+                    }`}
+                    aria-hidden
+                  />
+                  {dashboard.selectedRealmByRegion[dashboard.selectedRegion]
+                    ? 'Market live'
+                    : 'No realm'}
+                </span>
+                {dashboard.updatedAt && (
+                  <span className="text-xs text-text-secondary">
+                    Updated {formatRelativeTime(dashboard.updatedAt)}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
           {/* Market Stats */}
           <div>
             <h2 className="text-lg font-semibold mb-4">Market Statistics</h2>
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
               <StatCard
-                icon={STAT_ICON}
+                icon={ITEMS_ICON}
                 title="Total Items"
                 value={dashboard.stats?.totalItems.toLocaleString() ?? '—'}
-                subtitle="Items tracked"
+                subtitle={`${dashboard.stats?.categoryCount ?? 0} categories tracked`}
+                isLoading={dashboard.isLoading}
               />
               <StatCard
-                icon={STAT_ICON}
+                icon={AUCTIONS_ICON}
                 title="Active Auctions"
                 value={dashboard.stats?.totalAuctions.toLocaleString() ?? '—'}
                 subtitle="Current listings"
+                isLoading={dashboard.isLoading}
               />
               <StatCard
-                icon={STAT_ICON}
+                icon={VALUE_ICON}
                 title="Market Value"
-                value={dashboard.stats?.marketValue != null
-                  ? <GoldAmount copper={dashboard.stats.marketValue} />
-                    : '—'
-                }
-                subtitle="Total value"
+                value={dashboard.stats?.marketValue != null ? (
+                  <GoldAmount copper={dashboard.stats.marketValue} />
+                ) : (
+                  '—'
+                )}
+                subtitle="Total listed value"
+                isLoading={dashboard.isLoading}
               />
               <StatCard
-                icon={STAT_ICON}
-                title="Active Sellers"
-                value={dashboard.stats?.activeSellers != null ? dashboard.stats.activeSellers.toLocaleString() : '—'}
-                subtitle="Seller data unavailable from API"
+                icon={VOLUME_ICON}
+                title="Total Volume"
+                value={dashboard.stats?.totalQuantity.toLocaleString() ?? '—'}
+                subtitle="Units available"
+                isLoading={dashboard.isLoading}
               />
             </div>
           </div>
 
           {/* Charts & Top Movers */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
             <ChartWidget
               title="WoW Token Price"
               timeframe={dashboard.selectedTimeframe}
@@ -199,10 +246,11 @@ export default function HomePage() {
                 isLoading={dashboard.isLoading}
                 footer={GAINERS_FOOTER}
               />
-            </div>          </div>
+            </div>
+          </div>
 
           {/* Top Losers & Trending */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
             <TopMoversCard
               title="Top Losers"
               type="losers"
@@ -216,6 +264,15 @@ export default function HomePage() {
               items={dashboard.trending}
               isLoading={dashboard.isLoading}
             />
+          </div>
+
+          {/* Market Categories */}
+          <MarketCategories categories={dashboard.categories} isLoading={dashboard.isLoading} />
+
+          {/* Heatmap & Most Traded */}
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+            <MarketHeatmap categories={dashboard.categories} />
+            <MostTraded items={dashboard.mostTraded} isLoading={dashboard.isLoading} />
           </div>
         </div>
       </DashboardCenter>

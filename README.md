@@ -5,46 +5,72 @@ A professional real-time auction house price tracking application for World of W
 ## Features
 
 ### 🏠 Market Overview Dashboard
-- Real-time market statistics
+- Real-time market statistics (items, auctions, market value, volume)
 - Top gainers and losers
 - Trending items
-- Market value tracking
+- Market category breakdown and activity heatmap
+- Most-traded items by volume
 
-### 🔍 Item Search & Discovery
+### 🔍 Market Browser
+- Browse everything currently listed on the auction house
 - Powerful search with autocomplete
-- Advanced filtering options
-- Item quality indicators
-- Real-time price data
+- Advanced filters: quality, category, item class, price range, item level, stackable, bound, market activity, profitability, below-vendor-price
+- Full sort options (name, price, item level, quantity, listings, spread)
+- Filter chips and saved filter presets
+- Shareable URL state for any filtered view
 
 ### 📊 Interactive Charts
-- Professional candlestick charts
+- Candlestick, line, area and bar series
 - Multiple timeframes (1h to 1y)
-- Volume indicators
-- Technical analysis tools
+- Volume histogram
+- Technical indicators: SMA, EMA, Bollinger Bands, VWAP
+- Logarithmic and percentage price scales
+- Fullscreen mode, PNG export and shareable chart links
+
+### 🧾 Item Detail
+- Full item metadata (quality, class, level, binding, stats, use effects)
+- Current market price with min/average/median/max
+- Market depth histogram across price bands
+- Sellers table with sorting and pagination
+- Recorded price history table with CSV export
+- Related items from the same category
+- Working price-alert dialog and share button
 
 ### ⭐ Watchlist Management
 - Save favorite items
 - Track price changes
-- Bulk operations
-- Export/import functionality
+- Bulk select, remove, export and alert
+- CSV and JSON export, CSV/JSON import
+- Shareable watchlist links
+- Table and grid views
+- Filters by quality, category and price range
 
 ### 🚨 Price Alerts
-- Set price targets
+- Set price targets (above / below / % change)
+- Notification frequency (once / daily / always)
 - Browser notifications
-- Multiple alert types
-- Alert management
+- Alert management page with status filtering
 
 ### 🧮 Profit Calculator
 - Crafting profit calculator
 - Flipping calculator
 - ROI analysis
 - Break-even calculations
+- Configurable auction house cut
 
 ### ⚖️ Item Comparison
 - Side-by-side comparison
-- Up to 4 items
-- Detailed metrics
-- Best value indicators
+- Up to 6 items
+- Synchronised multi-series chart with % normalisation
+- Detailed metrics with best-value highlighting
+
+### 📈 Market Analytics
+- Market overview totals
+- Price distribution histogram
+- Volatility ranking
+- Supply & demand analysis
+- Flip candidate ranking
+- CSV report export
 
 ### 🌍 Realm Selection
 - All WoW realms supported
@@ -146,7 +172,7 @@ wow-market-tracker/
 - Fetches auction house data every 5 minutes
 - Calculates price statistics (min, max, avg, median)
 - Tracks price changes over time
-- Stores historical data locally
+- Collects a price snapshot for every listed item every 15 minutes, server-side, so the history is shared by all visitors and survives a browser cache clear
 
 ### Professional Charts
 - Candlestick charts with OHLCV data
@@ -154,6 +180,7 @@ wow-market-tracker/
 - Volume indicators
 - Technical analysis tools
 - Responsive design
+- History that keeps growing: the server-side collector records every item in the market, not just the ones you have open
 
 ### Smart Caching
 - IndexedDB for large datasets
@@ -165,7 +192,6 @@ wow-market-tracker/
 - Mobile-first design
 - Touch-optimized charts
 - Responsive navigation
-- PWA support
 
 ## API Endpoints
 
@@ -173,10 +199,64 @@ The application uses Next.js API routes as a proxy to the Blizzard API:
 
 - `GET /api/blizzard/realms` - Get connected realms
 - `GET /api/blizzard/realms/[id]` - Get realm details
-- `GET /api/blizzard/auctions/[realmId]` - Get auction data
+- `GET /api/blizzard/auctions/[realmId]` - Get per-item auction summaries for a realm
+- `GET /api/blizzard/commodities` - Get per-item summaries for the region-wide trade goods house
+- `GET /api/blizzard/listings/[realmId]/[itemId]` - Get the raw listings for one item
 - `GET /api/blizzard/items/search` - Search items
 - `GET /api/blizzard/items/[id]` - Get item details
 - `GET /api/blizzard/items/[id]/media` - Get item media
+- `GET /api/blizzard/items/media` - Get icons for a batch of items (`?ids=1,2,3`)
+- `GET /api/blizzard/token` - Get the WoW Token price
+- `GET /api/blizzard/history/[itemId]` - Get the price history for one item
+  (`?realmId=&region=&source=realm|commodities&timeframe=&limit=`)
+- `GET /api/blizzard/history` - Health and coverage report for the history store
+
+### Item metadata
+
+Blizzard's auction listings no longer embed the item object — a listing only
+carries `{ id, context, bonus_lists, modifiers }`. The name, quality, class and
+icon of each listed item therefore have to be resolved separately.
+
+`lib/item-meta-cache.ts` runs a background crawl that does exactly that, and
+persists the result to `.next/cache/item-meta/items.json` so a restart does not
+have to re-resolve the whole catalogue. The crawl tries the live
+(`static-{region}`) and Classic Era (`static-classic-{region}`) namespaces,
+because an id can exist in either one and the listing does not say which.
+
+### Price history
+
+Blizzard's API exposes **no** historical endpoint — there is no way to ask it
+what a price was last week. The history has to be collected.
+
+`lib/history-collector.ts` polls the auction house and the commodities house
+every 15 minutes and records a price snapshot for **every listed item**, not
+just the ones somebody has open in a tab. The snapshots are written to a
+SQLite database at `.next/cache/price-history/history.db` (created with
+`node:sqlite`, which needs Node 22.5+; on an older runtime the store simply
+reports itself unavailable and the app falls back to the browser-local
+history). Snapshots older than a year are pruned.
+
+The history is stored per **scope**, because prices are only comparable within
+a market:
+
+| Scope | What it holds |
+| --- | --- |
+| `us:realm:11` | One realm's auction house |
+| `us:commodities` | The region-wide trade goods house |
+
+The two are never mixed, so a chart can never draw a line between a realm
+price and a commodity price, and switching region in the UI does not splice
+two unrelated series into one.
+
+The browser still keeps its own copy in IndexedDB — it is fresher, because it
+updates on every page view — and the client merges the two series on
+`timestamp` when it renders the chart.
+
+To see how much history has accumulated:
+
+```bash
+curl http://localhost:3000/api/blizzard/history
+```
 
 ## Contributing
 

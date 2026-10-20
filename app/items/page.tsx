@@ -1,10 +1,11 @@
 'use client';
 
 import * as React from 'react';
-import { Filter, Star } from 'lucide-react';
+import { Filter, Star, X } from 'lucide-react';
 import Image from 'next/image';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
+import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -12,18 +13,30 @@ import { ItemSearchBox } from '@/components/items/ItemSearchBox';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
 import { DashboardHeader } from '@/components/layout/DashboardHeader';
 import { DashboardCenter } from '@/components/layout/DashboardCenter';
+import { FilterChips, FilterSidebar } from '@/components/filters/FilterSidebar';
 import { Suspense } from 'react';
 import { useInfiniteItemSearch, useItemPrices, useAuctionData, useCommoditiesData } from '@/hooks/useApi';
+import { useItemIcons } from '@/hooks/useItemIcons';
 import { useDebouncedValue } from '@/hooks/useItemSearch';
 import { highlightMatch } from '@/lib/highlight';
 import { useWatchlist } from '@/lib/storage';
 import { useRealmStore, useRegionStore } from '@/store';
 import { cn, getQualityColor } from '@/lib/utils';
 import { GoldAmount } from '@/components/ui/GoldAmount';
+import {
+  applyFilters,
+  DEFAULT_FILTERS,
+  filtersToParams,
+  hasActiveFilters,
+  parseFiltersFromParams,
+  type MarketFilters,
+} from '@/lib/market-filters';
+import type { ItemMarketSummary } from '@/lib/auction-trim';
 
-type QualityFilter = 'ALL' | 'POOR' | 'COMMON' | 'UNCOMMON' | 'RARE' | 'EPIC' | 'LEGENDARY';
+const EMPTY_SUMMARIES: ItemMarketSummary[] = [];
 
-const QUALITY_OPTIONS: QualityFilter[] = ['ALL', 'POOR', 'COMMON', 'UNCOMMON', 'RARE', 'EPIC', 'LEGENDARY'];
+/** How many market rows are shown per page. */
+const PAGE_SIZE = 50;
 
 export default function ItemsPage() {
   return (
@@ -41,7 +54,7 @@ function ItemsPageContent() {
   const selectedRealmId = selectedRealmByRegion[selectedRegion] ?? null;
 
   /**
-   * The URL is the single source of truth for the *committed* query.
+   * The URL is the single source of truth for the committed query.
    *
    * An earlier version kept a separate `debouncedQuery` state and synced it
    * both ways with the URL. On mount that raced: the seed effect set the query
@@ -50,6 +63,15 @@ function ItemsPageContent() {
    * Deriving the committed value from `searchParams` removes the loop entirely.
    */
   const committedQuery = (searchParams.get('search') || '').trim();
+
+  /**
+   * The filter state lives in the URL too, so a filtered view can be shared
+   * and survives a reload.
+   */
+  const filters = React.useMemo(
+    () => parseFiltersFromParams(searchParams),
+    [searchParams]
+  );
 
   // Only the text box needs local state; it re-seeds from the URL on navigation.
   const [inputValue, setInputValue] = React.useState(committedQuery);
@@ -62,8 +84,8 @@ function ItemsPageContent() {
     }
   }, [committedQuery]);
 
-  const [quality, setQuality] = React.useState<QualityFilter>('ALL');
   const [selectedItemId, setSelectedItemId] = React.useState<number | null>(null);
+  const [page, setPage] = React.useState(0);
   const { watchlist, addToWatchlist, removeFromWatchlist, isInWatchlist } = useWatchlist();
   const {
     data: searchPages,
@@ -81,34 +103,55 @@ function ItemsPageContent() {
   // pasted multi-word queries never search.
   const debouncedInput = useDebouncedValue(inputValue, 300);
 
+  /**
+   * Writes the filters back to the URL.
+   *
+   * The sort is part of the filter state, so it rides along in the same
+   * query string.
+   */
+  const applyFilterChange = React.useCallback(
+    (next: MarketFilters) => {
+      const params = filtersToParams(next);
+      const query = params.toString();
+      router.replace(query ? `/items?${query}` : '/items', { scroll: false });
+      setPage(0);
+    },
+    [router]
+  );
+
   React.useEffect(() => {
     const trimmed = debouncedInput.trim();
     if (trimmed === committedQuery) return;
     lastSeededQuery.current = trimmed;
-    const url = trimmed ? `/items?search=${encodeURIComponent(trimmed)}` : '/items';
-    router.replace(url, { scroll: false });
-  }, [debouncedInput, committedQuery, router]);
+
+    const params = filtersToParams({ ...filters, search: trimmed });
+    const query = params.toString();
+    router.replace(query ? `/items?${query}` : '/items', { scroll: false });
+  }, [debouncedInput, committedQuery, filters, router]);
 
   const handleSearch = (query: string) => {
     setInputValue(query);
     const trimmed = query.trim();
     lastSeededQuery.current = trimmed;
-    const url = trimmed ? `/items?search=${encodeURIComponent(trimmed)}` : '/items';
-    if (trimmed !== committedQuery) router.replace(url, { scroll: false });
+
+    const params = filtersToParams({ ...filters, search: trimmed });
+    const queryString = params.toString();
+    router.replace(queryString ? `/items?${queryString}` : '/items', { scroll: false });
   };
 
   const handleWatchlistToggle = (itemId: number) => {
     if (isInWatchlist(itemId)) {
       removeFromWatchlist(itemId);
-    } else {
-      const item = filteredResults.find((result) => result.id === itemId);
-      addToWatchlist(itemId, undefined, undefined, item ? {
-        name: item.name,
-        iconUrl: item.iconUrl,
-        quality: item.quality?.name,
-        itemClass: item.item_class?.name,
-      } : undefined);
+      return;
     }
+    // The row carries the name and quality already — no detail request needed.
+    const row = filteredResults.find((result) => result.id === itemId);
+    addToWatchlist(itemId, undefined, undefined, {
+      name: row?.name,
+      iconUrl: null,
+      quality: row?.quality,
+      itemClass: row?.itemClass,
+    });
   };
 
   const listedItemIds = React.useMemo(() => new Set([
@@ -117,19 +160,114 @@ function ItemsPageContent() {
     ...(commodities?.summaries ?? []).map((summary) => summary.id),
   ]), [auctionHouse?.summaries, commodities?.summaries]);
 
-  const filteredResults = React.useMemo(() => {
+  /**
+   * The market rows: every item currently listed on the auction house.
+   *
+   * This is the *market* view — it shows what is actually for sale right now,
+   * which is what the filters operate on. The name search above is a separate
+   * catalogue lookup, and the two are merged below.
+   */
+  const marketRows = React.useMemo(() => {
+    const summaries = [
+      ...(commodities?.summaries ?? EMPTY_SUMMARIES),
+      ...(auctionHouse?.summaries ?? EMPTY_SUMMARIES),
+    ];
+
+    // Deduplicate by id, keeping the cheapest price across both sources.
+    const byId = new Map<number, ItemMarketSummary>();
+    for (const summary of summaries) {
+      const existing = byId.get(summary.id);
+      if (!existing || summary.marketPrice < existing.marketPrice) {
+        byId.set(summary.id, summary);
+      }
+    }
+
+    return applyFilters([...byId.values()], filters);
+  }, [commodities?.summaries, auctionHouse?.summaries, filters]);
+
+  const searchResults = React.useMemo(() => {
     const allResults = searchPages?.pages.flatMap((page) => page.results) ?? [];
     const uniqueResults = [...new Map(allResults.map((item) => [item.id, item])).values()];
-    if (!uniqueResults.length) return [];
-    // Preserve the server's relevance order exactly. Previously a "listed
-    // items first" boolean sort re-ordered every result, so the best textual
-    // match could end up buried; listed status is now shown as a badge.
-    return quality === 'ALL'
-      ? uniqueResults
-      : uniqueResults.filter((item) => item.quality?.name === quality);
-  }, [searchPages?.pages, quality]);
+    // Apply the same filters to the catalogue results, so a search and a
+    // market filter compose instead of fighting each other.
+    return applyFilters(
+      uniqueResults.map((item) => ({
+        id: item.id,
+        minPrice: 0,
+        marketPrice: 0,
+        avgPrice: 0,
+        medianPrice: 0,
+        maxPrice: 0,
+        totalListings: 0,
+        totalQuantity: 0,
+        name: item.name,
+        quality: item.quality?.name,
+        itemClass: item.item_class?.name,
+        itemSubclass: item.item_subclass?.name,
+        itemLevel: item.level,
+        requiredLevel: item.required_level,
+        isStackable: item.is_stackable,
+        maxCount: item.max_count,
+      })),
+      filters
+    );
+  }, [searchPages?.pages, filters]);
 
-  const resultCount = searchPages?.pages[0]?.resultCount ?? filteredResults.length;
+  /**
+   * The visible list: the market rows when browsing the market, the search
+   * results when a catalogue query is active.
+   */
+  const filteredResults = React.useMemo(() => {
+    if (committedQuery) {
+      return searchResults.map((summary) => ({
+        ...summary,
+        // Prices come from the market rows when the item is listed there.
+        marketPrice:
+          marketRows.find((row) => row.id === summary.id)?.marketPrice ?? 0,
+        totalListings:
+          marketRows.find((row) => row.id === summary.id)?.totalListings ?? 0,
+        totalQuantity:
+          marketRows.find((row) => row.id === summary.id)?.totalQuantity ?? 0,
+      }));
+    }
+    return marketRows;
+  }, [committedQuery, searchResults, marketRows]);
+
+  const resultCount = committedQuery
+    ? (searchPages?.pages[0]?.resultCount ?? filteredResults.length)
+    : filteredResults.length;
+
+  const visibleRows = filteredResults.slice(0, (page + 1) * PAGE_SIZE);
+  const hasMoreRows = filteredResults.length > visibleRows.length;
+
+  /**
+   * The icons for the visible rows.
+   *
+   * Rows whose icon the server has already resolved carry their `fileDataId`,
+   * so they cost no request at all; only the rest are fetched, in one batch
+   * request for the whole page instead of one request per row.
+   */
+  const iconFileIds = React.useMemo(() => {
+    const map = new Map<number, number>();
+    for (const row of visibleRows) {
+      if (row.fileDataId) map.set(row.id, row.fileDataId);
+    }
+    return map;
+  }, [visibleRows]);
+
+  const icons = useItemIcons(visibleRows.map((row) => row.id), iconFileIds);
+
+  const selectedItem = filteredResults.find((item) => item.id === selectedItemId) ?? null;
+  const selectedItemPrices = useItemPrices(selectedItem?.id ?? 0);
+
+  /** The item classes present in the market, for the filter dropdown. */
+  const availableClasses = React.useMemo(() => {
+    const classes = new Set<string>();
+    for (const summary of marketRows) {
+      if (summary.itemClass) classes.add(summary.itemClass);
+    }
+    return Array.from(classes).sort();
+  }, [marketRows]);
 
   const loadMoreRef = React.useRef<HTMLDivElement>(null);
   React.useEffect(() => {
@@ -145,17 +283,25 @@ function ItemsPageContent() {
     return () => observer.disconnect();
   }, [fetchNextPage, hasNextPage, isFetchingNextPage]);
 
-  const selectedItem = filteredResults.find((item) => item.id === selectedItemId) ?? filteredResults[0] ?? null;
-  const selectedItemPrices = useItemPrices(selectedItem?.id ?? 0);
+  /** Copies a shareable link to the current filtered view. */
+  const handleShareView = async () => {
+    const url = window.location.href;
+    try {
+      await navigator.clipboard.writeText(url);
+      toast.success('Link to this view copied');
+    } catch {
+      window.prompt('Copy this link:', url);
+    }
+  };
 
   return (
     <DashboardLayout
       header={
         <DashboardHeader
-          title="Item Browser"
-          description="Search, filter, and inspect auction house items"
+          title="Market Browser"
+          description="Search and filter everything listed on the auction house"
           actions={
-            <div className="w-full sm:w-64">
+            <div className="flex w-full items-center gap-2 sm:w-96">
               <ItemSearchBox
                 value={inputValue}
                 onValueChange={setInputValue}
@@ -168,66 +314,35 @@ function ItemsPageContent() {
         />
       }
       sidebar={
-        <div className="space-y-4">
-          <div className="px-4 py-3 border-b">
-            <h3 className="font-semibold text-sm">Filters</h3>
-          </div>
-          <div className="px-4 space-y-4">
-            <div>
-              <div className="flex items-center gap-2 mb-2">
-                <Filter className="h-4 w-4 text-text-secondary" />
-                <span className="text-xs font-medium text-text-secondary">Quality</span>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {QUALITY_OPTIONS.map((option) => (
-                  <Button
-                    key={option}
-                    size="sm"
-                    variant={quality === option ? 'default' : 'outline'}
-                    onClick={() => setQuality(option)}
-                    className="text-xs"
-                  >
-                    {option}
-                  </Button>
-                ))}
-              </div>
-            </div>
-            <div className="rounded-lg bg-surface p-3 text-xs text-text-secondary">
-              {!selectedRealmId ? (
-                <>
-                  <div className="font-medium text-warning mb-1">Realm required</div>
-                  Select a realm from the header to view live prices.
-                </>
-              ) : (
-                <>
-                  <div className="font-medium text-success mb-1">Connected</div>
-                  Viewing prices for the selected realm.
-                </>
-              )}
-            </div>
-          </div>
-        </div>
+        <FilterSidebar
+          filters={filters}
+          onChange={applyFilterChange}
+          availableClasses={availableClasses}
+        />
       }
       panelOpen={!!selectedItem}
       panel={
         selectedItem ? (
           <div className="space-y-4">
-            <div className="p-4 border-b">
+            <div className="border-b p-4">
               <div className="flex items-start gap-3">
                 <Image
-                  src={selectedItem.iconUrl || `https://render.worldofwarcraft.com/us/icons/56/${selectedItem.id}.jpg`}
+                  src={icons[String(selectedItem.id)] ?? '/item-placeholder.svg'}
                   alt={selectedItem.name || 'Item'}
                   width={48}
                   height={48}
                   className="rounded"
                   unoptimized
                 />
-                <div className="flex-1 min-w-0">
-                  <h2 className="text-lg font-bold line-clamp-2" style={{ color: getQualityColor(selectedItem.quality?.name || 'COMMON') }}>
+                <div className="min-w-0 flex-1">
+                  <h2
+                    className="line-clamp-2 text-lg font-bold"
+                    style={{ color: getQualityColor(selectedItem.quality ?? 'COMMON') }}
+                  >
                     {selectedItem.name || 'Unknown Item'}
                   </h2>
                   <p className="text-xs text-text-secondary">
-                    Level {selectedItem.level ?? 'N/A'} • {selectedItem.item_class?.name || 'Unknown'}
+                    Level {selectedItem.itemLevel ?? 'N/A'} • {selectedItem.itemClass || 'Unknown'}
                   </p>
                 </div>
               </div>
@@ -241,25 +356,33 @@ function ItemsPageContent() {
                   <div className="text-sm text-text-secondary">Loading prices...</div>
                 ) : selectedItemPrices.data ? (
                   <>
-                    <div className="text-3xl font-bold gold-text">
+                    <div className="gold-text text-3xl font-bold">
                       <GoldAmount copper={selectedItemPrices.data.marketPrice} />
                     </div>
                     <div className="grid grid-cols-2 gap-2 text-xs">
-                      <div className="p-2 bg-surface rounded">
+                      <div className="rounded bg-surface p-2">
                         <div className="text-text-secondary">Min</div>
-                        <div className="font-semibold"><GoldAmount copper={selectedItemPrices.data.minPrice} /></div>
+                        <div className="font-semibold">
+                          <GoldAmount copper={selectedItemPrices.data.minPrice} />
+                        </div>
                       </div>
-                      <div className="p-2 bg-surface rounded">
+                      <div className="rounded bg-surface p-2">
                         <div className="text-text-secondary">Avg</div>
-                        <div className="font-semibold"><GoldAmount copper={selectedItemPrices.data.avgPrice} /></div>
+                        <div className="font-semibold">
+                          <GoldAmount copper={selectedItemPrices.data.avgPrice} />
+                        </div>
                       </div>
-                      <div className="p-2 bg-surface rounded">
+                      <div className="rounded bg-surface p-2">
                         <div className="text-text-secondary">Listings</div>
-                        <div className="font-semibold">{selectedItemPrices.data.totalListings}</div>
+                        <div className="font-semibold">
+                          {selectedItemPrices.data.totalListings}
+                        </div>
                       </div>
-                      <div className="p-2 bg-surface rounded">
+                      <div className="rounded bg-surface p-2">
                         <div className="text-text-secondary">Qty</div>
-                        <div className="font-semibold">{selectedItemPrices.data.totalQuantity.toLocaleString()}</div>
+                        <div className="font-semibold">
+                          {selectedItemPrices.data.totalQuantity.toLocaleString()}
+                        </div>
                       </div>
                     </div>
                   </>
@@ -277,8 +400,10 @@ function ItemsPageContent() {
                 variant="outline"
                 onClick={() => selectedItem && handleWatchlistToggle(selectedItem.id)}
               >
-                <Star className="h-4 w-4 mr-2" />
-                {selectedItem && isInWatchlist(selectedItem.id) ? 'Remove from Watchlist' : 'Add to Watchlist'}
+                <Star className="mr-2 h-4 w-4" />
+                {selectedItem && isInWatchlist(selectedItem.id)
+                  ? 'Remove from Watchlist'
+                  : 'Add to Watchlist'}
               </Button>
             </div>
           </div>
@@ -287,32 +412,38 @@ function ItemsPageContent() {
     >
       <DashboardCenter>
         <div className="space-y-6">
-          <div className="flex items-center justify-between">
+          {/* Summary + share */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="text-sm text-text-secondary">
-              {inputValue.trim().length === 1
-                ? 'Type at least 2 characters to search'
-                : filteredResults.length > 0
-                  ? `Showing ${filteredResults.length} of ${resultCount} items`
-                  : committedQuery
-                    ? 'No matching items'
-                    : 'Enter a search query to begin'}
+              {isLoading
+                ? 'Loading market data...'
+                : committedQuery
+                  ? `Showing ${filteredResults.length} of ${resultCount} catalogue results`
+                  : `Showing ${filteredResults.length.toLocaleString()} listed items`}
             </div>
-            {searchPages && (
-              <div className="text-sm text-text-secondary">
-                {searchPages.pages.length > 1 ? `${searchPages.pages.length} pages loaded` : null}
-                {isFetchingNextPage ? ' • loading more' : null}
-              </div>
-            )}
+            <div className="flex items-center gap-2">
+              {hasActiveFilters(filters) && (
+                <Badge variant="secondary">
+                  {Object.keys(filtersToParams(filters)).length} filters active
+                </Badge>
+              )}
+              <Button variant="outline" size="sm" onClick={handleShareView}>
+                Share view
+              </Button>
+            </div>
           </div>
 
+          {/* Active filter chips */}
+          <FilterChips filters={filters} onChange={applyFilterChange} />
+
           {isLoading && (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
               {[1, 2, 3, 4, 5, 6].map((i) => (
                 <Card key={i}>
                   <CardContent className="pt-6">
-                    <div className="h-12 bg-surface rounded animate-pulse mb-4" />
-                    <div className="h-4 bg-surface rounded animate-pulse w-3/4 mb-2" />
-                    <div className="h-3 bg-surface rounded animate-pulse w-1/2" />
+                    <div className="mb-4 h-12 animate-pulse rounded bg-surface" />
+                    <div className="mb-2 h-4 w-3/4 animate-pulse rounded bg-surface" />
+                    <div className="h-3 w-1/2 animate-pulse rounded bg-surface" />
                   </CardContent>
                 </Card>
               ))}
@@ -322,15 +453,17 @@ function ItemsPageContent() {
           {error && (
             <Card>
               <CardContent className="pt-6">
-                <div className="text-destructive mb-2">Could not load item results.</div>
-                <Button variant="outline" onClick={() => window.location.reload()}>Try Again</Button>
+                <div className="mb-2 text-destructive">Could not load item results.</div>
+                <Button variant="outline" onClick={() => window.location.reload()}>
+                  Try Again
+                </Button>
               </CardContent>
             </Card>
           )}
 
-          {!isLoading && !error && filteredResults.length > 0 ? (
+          {!isLoading && !error && visibleRows.length > 0 ? (
             <div className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
-              {filteredResults.map((item) => (
+              {visibleRows.map((item) => (
                 <div
                   key={item.id}
                   className={cn(
@@ -339,25 +472,60 @@ function ItemsPageContent() {
                   )}
                   onClick={() => setSelectedItemId(item.id)}
                 >
-                  <Image src={item.iconUrl || `https://render.worldofwarcraft.com/us/icons/56/${item.id}.jpg`} alt="" width={40} height={40} className="rounded" unoptimized />
+                  <Image
+                    src={icons[String(item.id)] ?? '/item-placeholder.svg'}
+                    alt=""
+                    width={40}
+                    height={40}
+                    className="rounded"
+                    unoptimized
+                  />
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-sm font-medium" style={{ color: getQualityColor(item.quality?.name || 'COMMON') }}>
-                      {highlightMatch(item.name || 'Unknown Item', committedQuery)}
+                    <div
+                      className="truncate text-sm font-medium"
+                      style={{ color: getQualityColor(item.quality ?? 'COMMON') }}
+                    >
+                      {committedQuery
+                        ? highlightMatch(item.name || 'Unknown Item', committedQuery)
+                        : item.name || `Item #${item.id}`}
                     </div>
                     <div className="truncate text-xs text-text-secondary">
-                      {item.item_class?.name || 'Unknown'} • {item.item_subclass?.name || 'Unknown'} • Stack {item.max_count || 1}
+                      {item.itemClass || 'Unknown'}
+                      {item.itemSubclass ? ` • ${item.itemSubclass}` : ''}
+                      {item.itemLevel ? ` • Level ${item.itemLevel}` : ''}
+                      {item.totalListings ? ` • ${item.totalListings} listings` : ''}
                     </div>
                   </div>
                   {listedItemIds.has(item.id) && (
-                    <Badge variant="outline" className="hidden shrink-0 border-success/40 text-success md:inline-flex">
+                    <Badge
+                      variant="outline"
+                      className="hidden shrink-0 border-success/40 text-success md:inline-flex"
+                    >
                       Listed
                     </Badge>
                   )}
-                  <div className="hidden shrink-0 sm:block"><ItemMiniPrice itemId={item.id} /></div>
-                  <Button variant="ghost" size="icon-sm" onClick={(e) => { e.stopPropagation(); handleWatchlistToggle(item.id); }} className={cn('shrink-0', isInWatchlist(item.id) && 'text-warning')}>
+                  <div className="hidden shrink-0 sm:block">
+                    {item.marketPrice > 0 ? (
+                      <ItemMiniPrice itemId={item.id} />
+                    ) : (
+                      <span className="text-xs text-text-secondary">Not listed</span>
+                    )}
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleWatchlistToggle(item.id);
+                    }}
+                    className={cn('shrink-0', isInWatchlist(item.id) && 'text-warning')}
+                  >
                     <Star className={cn('h-4 w-4', isInWatchlist(item.id) && 'fill-current')} />
+                    <span className="sr-only">Toggle watchlist</span>
                   </Button>
-                  <Button variant="ghost" size="sm" asChild><Link href={`/items/${item.id}`}>Details</Link></Button>
+                  <Button variant="ghost" size="sm" asChild>
+                    <Link href={`/items/${item.id}`}>Details</Link>
+                  </Button>
                 </div>
               ))}
             </div>
@@ -365,19 +533,29 @@ function ItemsPageContent() {
             !isLoading && !error && (
               <Card>
                 <CardContent className="pt-10 text-center">
-                  <div className="text-6xl mb-4">🔍</div>
-                  <h3 className="text-xl font-semibold mb-2">
-                    {committedQuery ? 'No Items Found' : 'Start Searching'}
+                  <div className="mb-4 text-6xl">
+                    {hasActiveFilters(filters) ? <Filter className="mx-auto h-12 w-12" /> : '🔍'}
+                  </div>
+                  <h3 className="mb-2 text-xl font-semibold">
+                    {hasActiveFilters(filters)
+                      ? 'No Items Match These Filters'
+                      : committedQuery
+                        ? 'No Items Found'
+                        : 'No Market Data Yet'}
                   </h3>
-                  <p className="text-text-secondary mb-6">
-                    {committedQuery
-                      ? 'Try another item name or remove a filter.'
-                      : 'Search for an item to see market results and details.'}
+                  <p className="mb-6 text-text-secondary">
+                    {hasActiveFilters(filters)
+                      ? 'Try widening the price range or removing a filter.'
+                      : committedQuery
+                        ? 'Try another item name or remove a filter.'
+                        : 'Select a realm to load live auction house data.'}
                   </p>
                   <div className="flex justify-center gap-2">
-                    <Button variant="outline" onClick={() => setQuality('ALL')}>
-                      Reset Filters
-                    </Button>
+                    {hasActiveFilters(filters) && (
+                      <Button variant="outline" onClick={() => applyFilterChange(DEFAULT_FILTERS)}>
+                        Reset Filters
+                      </Button>
+                    )}
                     <Button variant="outline" asChild>
                       <Link href="/watchlist">View Watchlist</Link>
                     </Button>
@@ -387,9 +565,44 @@ function ItemsPageContent() {
             )
           )}
 
-          {searchPages && <div ref={loadMoreRef} className="flex min-h-12 items-center justify-center text-sm text-text-secondary">
-            {isFetchingNextPage ? 'Loading more items...' : hasNextPage ? 'Scroll to load more' : 'End of results'}
-          </div>}
+          {/* Pagination */}
+          {visibleRows.length > 0 && (
+            <div className="flex items-center justify-center gap-3">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setPage((current) => Math.max(0, current - 1))}
+                disabled={page === 0}
+              >
+                <X className="mr-1.5 h-3.5 w-3.5 rotate-45" />
+                Previous
+              </Button>
+              <span className="text-sm text-text-secondary">
+                Page {page + 1} of {Math.max(1, Math.ceil(filteredResults.length / PAGE_SIZE))}
+              </span>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setPage((current) => current + 1)}
+                disabled={!hasMoreRows}
+              >
+                Next
+              </Button>
+            </div>
+          )}
+
+          {searchPages && (
+            <div
+              ref={loadMoreRef}
+              className="flex min-h-12 items-center justify-center text-sm text-text-secondary"
+            >
+              {isFetchingNextPage
+                ? 'Loading more items...'
+                : hasNextPage
+                  ? 'Scroll to load more'
+                  : 'End of results'}
+            </div>
+          )}
         </div>
       </DashboardCenter>
     </DashboardLayout>
@@ -399,10 +612,10 @@ function ItemsPageContent() {
 function DashboardLoadingState() {
   return (
     <div className="p-8">
-      <div className="h-8 bg-surface rounded animate-pulse w-64 mb-6" />
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+      <div className="mb-6 h-8 w-64 animate-pulse rounded bg-surface" />
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
         {[1, 2, 3, 4, 5, 6].map((i) => (
-          <div key={i} className="h-40 bg-surface rounded animate-pulse" />
+          <div key={i} className="h-40 animate-pulse rounded bg-surface" />
         ))}
       </div>
     </div>
@@ -422,8 +635,12 @@ function ItemMiniPrice({ itemId }: { itemId: number }) {
 
   return (
     <div className="flex items-center gap-2">
-      <span className="text-sm font-medium"><GoldAmount copper={data.marketPrice} /></span>
-      <span className="text-xs text-text-secondary">{data.totalListings.toLocaleString()} listings</span>
+      <span className="text-sm font-medium">
+        <GoldAmount copper={data.marketPrice} />
+      </span>
+      <span className="text-xs text-text-secondary">
+        {data.totalListings.toLocaleString()} listings
+      </span>
     </div>
   );
 }

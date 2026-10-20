@@ -82,6 +82,23 @@ class WoWMarketDB extends Dexie {
 
 export const db = new WoWMarketDB();
 
+/**
+ * Whether a snapshot belongs to the given market scope.
+ *
+ * Snapshots written before the scope existed have no `scope` field, and they
+ * were all realm listings for one realm — so they match a realm scope and do
+ * not match the region-wide commodities scope. That keeps the history that
+ * was collected before the scope existed visible instead of silently
+ * dropping it.
+ */
+function matchesScope(snapshot: PriceSnapshot, scope: string): boolean {
+  if (!snapshot.scope) {
+    // Legacy rows: realm listings only.
+    return scope.includes(':realm:');
+  }
+  return snapshot.scope === scope;
+}
+
 // Cache management utilities
 export class CacheManager {
   private static readonly CACHE_DURATIONS = {
@@ -96,7 +113,7 @@ export class CacheManager {
   static async savePriceSnapshot(snapshot: PriceSnapshot): Promise<void> {
     const record = {
       ...snapshot,
-      id: `${snapshot.itemId}-${snapshot.realmId}-${snapshot.timestamp}`,
+      id: snapshot.id ?? `${snapshot.itemId}-${snapshot.scope ?? snapshot.realmId}-${snapshot.timestamp}`,
     };
     try {
       await db.priceHistory.put(record);
@@ -110,14 +127,30 @@ export class CacheManager {
     try {
       await db.priceHistory.bulkPut(snapshots.map((snapshot) => ({
         ...snapshot,
-        id: `${snapshot.itemId}-${snapshot.realmId}-${snapshot.timestamp}`,
+        id: snapshot.id ?? `${snapshot.itemId}-${snapshot.scope ?? snapshot.realmId}-${snapshot.timestamp}`,
       })));
     } catch {
       snapshots.forEach((snapshot) => this.saveLocalPriceSnapshot(snapshot));
     }
   }
 
-  static async getPriceHistory(itemId: number, realmId: number, limit?: number): Promise<PriceSnapshot[]> {
+  /**
+   * The history for one item in one market.
+   *
+   * `scope` distinguishes the region and the auction house, because a
+   * realm's gear and the region-wide trade goods are different markets and
+   * the EU is not the US. Without it, switching region in the UI would
+   * splice two unrelated price series into one chart.
+   *
+   * Snapshots written before the scope existed have no `scope` field; they
+   * are matched by realm id so the history collected so far is not lost.
+   */
+  static async getPriceHistory(
+    itemId: number,
+    realmId: number,
+    limit?: number,
+    scope?: string
+  ): Promise<PriceSnapshot[]> {
     const cutoff = Date.now() - this.CACHE_DURATIONS.priceHistory;
 
     try {
@@ -144,34 +177,37 @@ export class CacheManager {
 
       const fresh = results
         .filter((snapshot) => snapshot.timestamp > cutoff)
+        .filter((snapshot) => (scope ? matchesScope(snapshot, scope) : true))
         .sort((a, b) => b.timestamp - a.timestamp);
 
       return this.mergeLocalPriceHistory(
         itemId,
         realmId,
         limit ? fresh.slice(0, limit) : fresh,
-        limit
+        limit,
+        scope
       );
     } catch {
       // Older local databases may not have the compound index yet.
       try {
         const results = (await db.priceHistory.toArray())
           .filter((snapshot) => snapshot.itemId === itemId && snapshot.realmId === realmId && snapshot.timestamp > cutoff)
+          .filter((snapshot) => (scope ? matchesScope(snapshot, scope) : true))
           .sort((a, b) => b.timestamp - a.timestamp);
-        return this.mergeLocalPriceHistory(itemId, realmId, results, limit);
+        return this.mergeLocalPriceHistory(itemId, realmId, results, limit, scope);
       } catch {
-        return this.mergeLocalPriceHistory(itemId, realmId, [], limit);
+        return this.mergeLocalPriceHistory(itemId, realmId, [], limit, scope);
       }
     }
   }
 
-  private static localPriceHistoryKey(itemId: number, realmId: number): string {
-    return `wow-market-price-history-${realmId}-${itemId}`;
+  private static localPriceHistoryKey(itemId: number, realmId: number, scope?: string): string {
+    return `wow-market-price-history-${realmId}-${scope ?? 'any'}-${itemId}`;
   }
 
   private static saveLocalPriceSnapshot(snapshot: PriceSnapshot): void {
     if (typeof window === 'undefined') return;
-    const key = this.localPriceHistoryKey(snapshot.itemId, snapshot.realmId);
+    const key = this.localPriceHistoryKey(snapshot.itemId, snapshot.realmId, snapshot.scope);
     try {
       const current = JSON.parse(localStorage.getItem(key) || '[]') as PriceSnapshot[];
       const next = [...current.filter((item) => item.timestamp !== snapshot.timestamp), snapshot]
@@ -187,13 +223,30 @@ export class CacheManager {
     itemId: number,
     realmId: number,
     results: PriceSnapshot[],
-    limit?: number
+    limit?: number,
+    scope?: string
   ): PriceSnapshot[] {
     if (typeof window === 'undefined') return limit ? results.slice(0, limit) : results;
     try {
-      const local = JSON.parse(localStorage.getItem(this.localPriceHistoryKey(itemId, realmId)) || '[]') as PriceSnapshot[];
+      // Both the scoped key and the legacy unscoped key are read, so history
+      // that was written before the scope existed still shows up.
+      const keys = [
+        this.localPriceHistoryKey(itemId, realmId, scope),
+        this.localPriceHistoryKey(itemId, realmId),
+      ];
+      const local: PriceSnapshot[] = [];
+      for (const key of keys) {
+        try {
+          const parsed = JSON.parse(localStorage.getItem(key) || '[]') as PriceSnapshot[];
+          local.push(...parsed);
+        } catch {
+          // A corrupt key must not take the others down.
+        }
+      }
+
       const merged = [...results, ...local]
         .filter((snapshot) => snapshot.itemId === itemId && snapshot.realmId === realmId)
+        .filter((snapshot) => (scope ? matchesScope(snapshot, scope) : true))
         .sort((a, b) => b.timestamp - a.timestamp)
         .filter((snapshot, index, all) => all.findIndex((item) => item.timestamp === snapshot.timestamp) === index);
       return limit ? merged.slice(0, limit) : merged;
@@ -223,14 +276,23 @@ export class CacheManager {
    * `.reverse().sortBy(...)`. That chain silently returned zero rows for data
    * the raw IndexedDB read could see — the same bug that left the item price
    * chart permanently empty.
+   *
+   * When a `scope` is given, only snapshots from that market are considered.
+   * Without it the two markets would be interleaved, and the mover
+   * calculation would compare a realm price against a commodity price.
    */
-  static async getLatestSnapshotsByItem(realmId: number): Promise<Map<number, PriceSnapshot[]>> {
+  static async getLatestSnapshotsByItem(
+    realmId: number,
+    scope?: string
+  ): Promise<Map<number, PriceSnapshot[]>> {
     const snapshots = await db.priceHistory
       .where('realmId')
       .equals(realmId)
       .toArray();
 
-    const ordered = snapshots.sort((a, b) => b.timestamp - a.timestamp);
+    const ordered = snapshots
+      .filter((snapshot) => (scope ? matchesScope(snapshot, scope) : true))
+      .sort((a, b) => b.timestamp - a.timestamp);
     const latestByItem = new Map<number, PriceSnapshot[]>();
 
     for (const snapshot of ordered) {

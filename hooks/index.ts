@@ -1,7 +1,8 @@
 export { useDashboardData } from './useDashboardData';
 export { useDashboardState } from './useDashboardState';
 export { useServerStatus } from './useServerStatus';
-export { useMarketAlerts } from './useMarketAlerts';
+export { useRelatedItems } from './useRelatedItems';
+export { useItemIcons } from './useItemIcons';
 
 export * from './useApi';
 

@@ -137,6 +137,13 @@ export interface ItemMedia {
   assets: Array<{
     key: string;
     value: string; // URL to image
+    /**
+     * The render service's file id for the asset.
+     *
+     * The icon URL is keyed by this id, not by the item id — building the URL
+     * from the item id yields a 403 from the render service.
+     */
+    file_data_id?: number;
   }>;
 }
 
@@ -172,6 +179,16 @@ export interface PriceSnapshot {
   id?: string; // Optional for database operations
   itemId: number;
   realmId: number;
+  /**
+   * The market this snapshot belongs to.
+   *
+   * Prices are not comparable across regions or across auction houses: a
+   * realm's gear and the region-wide trade goods are different markets, and
+   * the EU market is not the US market. The browser store therefore keys its
+   * history by scope as well, so a visitor who switches region or realm does
+   * not get a series stitched together from two different markets.
+   */
+  scope?: string;
   timestamp: number;
   minBuyout: number;
   maxBuyout: number;

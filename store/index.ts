@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { devtools, persist } from 'zustand/middleware';
-import type { Realm, UserSettings, Theme } from '@/types';
+import type { Realm, UserSettings } from '@/types';
 import type { BlizzardRegion } from '@/config/blizzard';
 import { normalizeTimeframe, type TimeframeValue } from '@/lib/timeframes';
 
@@ -10,6 +10,17 @@ interface RealmState {
   availableRealms: Realm[];
   isLoading: boolean;
   error: string | null;
+  /**
+   * True once the persisted state has been read from storage.
+   *
+   * The persisted state is only available in the browser, so the first render
+   * — on the server and during hydration — always sees an empty realm
+   * selection. Without this flag a component cannot tell "no realm is
+   * selected" apart from "the realm has not been read yet", and a page that
+   * bails out early on a missing realm (the analytics page, the dashboard)
+   * would show its empty state forever.
+   */
+  hasHydrated: boolean;
   setSelectedRealm: (region: BlizzardRegion, realmId: number | null) => void;
   setAvailableRealms: (realms: Realm[]) => void;
   setLoading: (loading: boolean) => void;
@@ -24,6 +35,7 @@ export const useRealmStore = create<RealmState>()(
         availableRealms: [],
         isLoading: false,
         error: null,
+        hasHydrated: false,
         setSelectedRealm: (region, realmId) =>
           set((state) => ({
             selectedRealmByRegion: {
@@ -39,6 +51,13 @@ export const useRealmStore = create<RealmState>()(
         name: 'wow-market-realm',
         version: 1,
         partialize: (state) => ({ selectedRealmByRegion: state.selectedRealmByRegion }),
+        onRehydrateStorage: () => (state) => {
+          // Flag the rehydration so the pages that depend on the realm can
+          // wait for it instead of rendering their empty state. The store
+          // itself is read here, so the update is applied through it rather
+          // than through the (not yet defined) action.
+          if (state) useRealmStore.setState({ hasHydrated: true });
+        },
         migrate: (persistedState: any) => {
           // v0 -> v1 migration (selectedRealmId -> selectedRealmByRegion.us)
           if (persistedState?.selectedRealmId !== undefined) {
@@ -57,33 +76,6 @@ export const useRealmStore = create<RealmState>()(
       }
     ),
     { name: 'realm-store' }
-  )
-);
-
-// Theme Store
-interface ThemeState {
-  theme: Theme;
-  setTheme: (theme: Theme) => void;
-  toggleTheme: () => void;
-}
-
-export const useThemeStore = create<ThemeState>()(
-  devtools(
-    (set, get) => ({
-      theme: { mode: 'dark' },
-      setTheme: (theme) => set({ theme }),
-      toggleTheme: () => {
-        const current = get().theme.mode;
-        let next: Theme['mode'];
-        
-        if (current === 'dark') next = 'light';
-        else if (current === 'light') next = 'system';
-        else next = 'dark';
-        
-        set({ theme: { mode: next } });
-      },
-    }),
-    { name: 'theme-store' }
   )
 );
 
