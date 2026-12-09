@@ -3,6 +3,7 @@ import { getSnapshots, getHistoryStats, buildScope } from '@/lib/price-history-s
 import { aggregateToOHLCV } from '@/lib/price-calculator';
 import { normalizeTimeframe, getBucketStart } from '@/lib/timeframes';
 import { isValidRegion } from '@/config/blizzard';
+import { FOREVER_DEFAULT_HOUSE_ID, normalizeEdition } from '@/config/editions';
 import type { CandleInterval } from '@/lib/timeframes';
 
 /**
@@ -35,15 +36,25 @@ export async function GET(
 
     const regionParam = searchParams.get('region') || 'us';
     const region = isValidRegion(regionParam) ? regionParam : 'us';
+    const edition = normalizeEdition(searchParams.get('edition'));
     const realmId = parseInt(searchParams.get('realmId') || '', 10) || 11;
     const sourceParam = searchParams.get('source');
-    const source: 'realm' | 'commodities' = sourceParam === 'commodities' ? 'commodities' : 'realm';
+    const source: 'realm' | 'commodities' | 'forever' =
+      edition === 'forever' || sourceParam === 'forever'
+        ? 'forever'
+        : sourceParam === 'commodities'
+          ? 'commodities'
+          : 'realm';
     const timeframe = normalizeTimeframe(searchParams.get('timeframe'));
     const limit = Math.max(1, Math.min(parseInt(searchParams.get('limit') || '', 10) || 1000, 5000));
     const sinceParam = parseInt(searchParams.get('since') || '', 10);
     const since = Number.isFinite(sinceParam) && sinceParam > 0 ? sinceParam : undefined;
 
-    const scope = buildScope(region, source, realmId);
+    const houseId = parseInt(searchParams.get('houseId') || '', 10) || FOREVER_DEFAULT_HOUSE_ID;
+    const scope =
+      source === 'forever'
+        ? buildScope(region, 'forever', houseId)
+        : buildScope(region, source, realmId);
     const snapshots = await getSnapshots({ itemId, scope, limit, since });
 
     // The chart wants candles, and the history table wants the raw points.
@@ -57,6 +68,7 @@ export async function GET(
         itemId,
         realmId,
         region,
+        edition,
         source,
         scope,
         timeframe,

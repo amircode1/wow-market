@@ -3,14 +3,15 @@
   "version": "0.1.0",
   "private": true,
   "engines": {
-    "node": ">=20.9.0 <23"
+    "node": ">=22.5.0 <25"
   },
   "scripts": {
     "dev": "next dev",
     "build": "next build --turbopack",
     "start": "next start",
     "verify:timeframes": "tsx scripts/verify-timeframes.ts",
-    "verify:history": "tsx scripts/verify-history.ts"
+    "verify:history": "tsx scripts/verify-history.ts",
+    "seed:item-meta": "tsx scripts/seed-item-meta.ts"
   },
   "dependencies": {
     "@radix-ui/react-dialog": "^1.1.15",

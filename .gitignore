@@ -39,3 +39,11 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# server data (durable caches live here; the committed seeds are the exception)
+data/item-meta/
+data/item-name-index/
+data/price-history/
+*.db
+*.db-wal
+*.db-shm

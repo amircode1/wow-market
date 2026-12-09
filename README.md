@@ -78,6 +78,18 @@ A professional real-time auction house price tracking application for World of W
 - Realm status indicators
 - Quick realm switching
 
+### ✨ WoW Forever Edition
+- A second, fully separate edition next to Retail: Blizzard's permanent
+  vanilla-rooted game (launched 2026-11-04, client 1.60.1.x)
+- Uses the Forever namespaces (`dynamic-forever-{region}`,
+  `static-forever-{region}`) and the ruleset-based auction endpoints
+- No realms: 15 auction houses (Alliance / Horde / Blackwater × PvP /
+  Normal / Hardcore / RP / RP PvP), picked from the header
+- Dedicated `/forever` overview page; every other page (items, dashboard,
+  charts, history) follows the edition switcher
+- Item names fall back to Wowhead's Forever tooltip data for the ~43% of
+  Forever item ids the Forever catalogue does not carry
+
 ## Technology Stack
 
 - **Framework**: Next.js 14 with App Router
@@ -210,6 +222,11 @@ The application uses Next.js API routes as a proxy to the Blizzard API:
 - `GET /api/blizzard/history/[itemId]` - Get the price history for one item
   (`?realmId=&region=&source=realm|commodities&timeframe=&limit=`)
 - `GET /api/blizzard/history` - Health and coverage report for the history store
+- `GET /api/blizzard/forever/rulesets` - Forever rulesets + auction-house catalogue (`?region=`)
+- `GET /api/blizzard/forever/auctions/[houseId]` - One Forever house, pre-aggregated (`?region=`)
+- `GET /api/health` - Lightweight health / keep-alive ping
+
+Every market endpoint accepts `?edition=retail|forever` (default `retail`).
 
 ### Item metadata
 
@@ -218,10 +235,23 @@ carries `{ id, context, bonus_lists, modifiers }`. The name, quality, class and
 icon of each listed item therefore have to be resolved separately.
 
 `lib/item-meta-cache.ts` runs a background crawl that does exactly that, and
-persists the result to `.next/cache/item-meta/items.json` so a restart does not
-have to re-resolve the whole catalogue. The crawl tries the live
+persists the result to `data/item-meta/items.json` so a restart does not have
+to re-resolve the whole catalogue. The crawl tries the live
 (`static-{region}`) and Classic Era (`static-classic-{region}`) namespaces,
 because an id can exist in either one and the listing does not say which.
+
+Two things keep names present on the deployed (serverless) site, where the
+background crawl is killed when the function returns:
+
+1. **A committed seed** — `data/item-meta-seed.json` (~30k items) is loaded on
+   cold start, so the first response already carries names. Regenerate it
+   with `npm run seed:item-meta` after the local cache warms up.
+2. **Inline hydration** — the market routes resolve the first page of items
+   synchronously before responding, so the visible rows are never nameless.
+
+Market payloads are also served stale-while-revalidate from an in-process
+cache (`lib/market-cache.ts`): the first request pays the upstream cost,
+every following one is instant until the background refresh lands.
 
 ### Price history
 
@@ -231,10 +261,11 @@ what a price was last week. The history has to be collected.
 `lib/history-collector.ts` polls the auction house and the commodities house
 every 15 minutes and records a price snapshot for **every listed item**, not
 just the ones somebody has open in a tab. The snapshots are written to a
-SQLite database at `.next/cache/price-history/history.db` (created with
-`node:sqlite`, which needs Node 22.5+; on an older runtime the store simply
-reports itself unavailable and the app falls back to the browser-local
-history). Snapshots older than a year are pruned.
+SQLite database at `data/price-history/history.db` (created with
+`node:sqlite`, which needs Node 22.5+ — Netlify is pinned to Node 22; on an
+older runtime the store simply reports itself unavailable and the app falls
+back to the browser-local history). Snapshots older than a year are pruned
+and the freed pages reclaimed with `VACUUM`.
 
 The history is stored per **scope**, because prices are only comparable within
 a market:
@@ -243,6 +274,7 @@ a market:
 | --- | --- |
 | `us:realm:11` | One realm's auction house |
 | `us:commodities` | The region-wide trade goods house |
+| `us:forever:110` | One WoW Forever auction house |
 
 The two are never mixed, so a chart can never draw a line between a realm
 price and a commodity price, and switching region in the UI does not splice

@@ -11,7 +11,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 
-export function RealmSelector() {
+export function RealmSelector({ className }: { className?: string }) {
   const { selectedRegion } = useRegionStore();
   const { selectedRealmByRegion, setSelectedRealm } = useRealmStore();
   const { data: realms, isLoading } = useRealms();
@@ -51,7 +51,7 @@ export function RealmSelector() {
       onValueChange={handleRealmChange}
       disabled={isLoading || realmList.length === 0}
     >
-      <SelectTrigger className="w-[160px]">
+      <SelectTrigger className={className ?? 'w-[160px]'}>
         <Server className="h-4 w-4 mr-2" />
         <SelectValue placeholder={isLoading ? 'Loading...' : 'Select realm'}>
           {selectedRealmName}

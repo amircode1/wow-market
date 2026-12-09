@@ -15,12 +15,12 @@ import { DashboardHeader } from '@/components/layout/DashboardHeader';
 import { DashboardCenter } from '@/components/layout/DashboardCenter';
 import { FilterChips, FilterSidebar } from '@/components/filters/FilterSidebar';
 import { Suspense } from 'react';
-import { useInfiniteItemSearch, useItemPrices, useAuctionData, useCommoditiesData } from '@/hooks/useApi';
+import { useInfiniteItemSearch, useItemPrices, useAuctionData, useCommoditiesData, useForeverAuctions } from '@/hooks/useApi';
 import { useItemIcons } from '@/hooks/useItemIcons';
 import { useDebouncedValue } from '@/hooks/useItemSearch';
 import { highlightMatch } from '@/lib/highlight';
 import { useWatchlist } from '@/lib/storage';
-import { useRealmStore, useRegionStore } from '@/store';
+import { useEditionStore, useRealmStore, useRegionStore } from '@/store';
 import { cn, getQualityColor } from '@/lib/utils';
 import { GoldAmount } from '@/components/ui/GoldAmount';
 import {
@@ -95,8 +95,11 @@ function ItemsPageContent() {
     fetchNextPage,
     error,
   } = useInfiniteItemSearch(committedQuery);
+  const { selectedEdition } = useEditionStore();
+  const isForever = selectedEdition === 'forever';
   const { data: auctionHouse } = useAuctionData(selectedRealmId || 0);
   const { data: commodities } = useCommoditiesData();
+  const { data: foreverHouse } = useForeverAuctions();
 
   // Straight debounce. The old `endsWith(' ')` guard silently swallowed the
   // update whenever the timer happened to fire on a trailing space, which made
@@ -158,7 +161,8 @@ function ItemsPageContent() {
     // Both sources are per-item summaries, so the id list is the whole payload.
     ...(auctionHouse?.summaries ?? []).map((summary) => summary.id),
     ...(commodities?.summaries ?? []).map((summary) => summary.id),
-  ]), [auctionHouse?.summaries, commodities?.summaries]);
+    ...(foreverHouse?.summaries ?? []).map((summary) => summary.id),
+  ]), [auctionHouse?.summaries, commodities?.summaries, foreverHouse?.summaries]);
 
   /**
    * The market rows: every item currently listed on the auction house.
@@ -168,10 +172,14 @@ function ItemsPageContent() {
    * catalogue lookup, and the two are merged below.
    */
   const marketRows = React.useMemo(() => {
-    const summaries = [
-      ...(commodities?.summaries ?? EMPTY_SUMMARIES),
-      ...(auctionHouse?.summaries ?? EMPTY_SUMMARIES),
-    ];
+    // In Forever mode the market is the selected house alone; retail merges
+    // the realm house with the region-wide commodities house.
+    const summaries = isForever
+      ? [...(foreverHouse?.summaries ?? EMPTY_SUMMARIES)]
+      : [
+          ...(commodities?.summaries ?? EMPTY_SUMMARIES),
+          ...(auctionHouse?.summaries ?? EMPTY_SUMMARIES),
+        ];
 
     // Deduplicate by id, keeping the cheapest price across both sources.
     const byId = new Map<number, ItemMarketSummary>();
@@ -183,7 +191,7 @@ function ItemsPageContent() {
     }
 
     return applyFilters([...byId.values()], filters);
-  }, [commodities?.summaries, auctionHouse?.summaries, filters]);
+  }, [commodities?.summaries, auctionHouse?.summaries, foreverHouse?.summaries, filters, isForever]);
 
   const searchResults = React.useMemo(() => {
     const allResults = searchPages?.pages.flatMap((page) => page.results) ?? [];

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getBlizzardAPI, getBlizzardAPIForRegion } from '@/lib/blizzard-api-helper';
 import { hydrateIconFileIds, hydrateMetadataNow } from '@/lib/item-meta-cache';
 import { isValidRegion } from '@/config/blizzard';
+import { normalizeEdition } from '@/config/editions';
 
 export async function GET(
   request: NextRequest,
@@ -21,6 +22,7 @@ export async function GET(
     const { searchParams } = new URL(request.url);
     const regionParam = searchParams.get('region') || 'us';
     const region = isValidRegion(regionParam) ? regionParam : 'us';
+    const edition = normalizeEdition(searchParams.get('edition'));
 
     const api = getBlizzardAPI(request);
     const data = await api.getItemDetails(itemId);
@@ -29,17 +31,17 @@ export async function GET(
     // detail page is the one place that waits for a single item, so it is the
     // right place to pay the round trip.
     await hydrateMetadataNow(region, [itemId], async (targetRegion, targetId) => {
-      const targetApi = getBlizzardAPIForRegion(targetRegion);
+      const targetApi = getBlizzardAPIForRegion(targetRegion, edition);
       return (await targetApi.getItemMeta(targetId)) ?? undefined;
-    });
+    }, edition);
 
     // Resolve the icon file id too, so the market rows for this item get a
     // real icon instead of the placeholder.
     void hydrateIconFileIds(region, [itemId], async (targetRegion, targetId) => {
-      const targetApi = getBlizzardAPIForRegion(targetRegion);
+      const targetApi = getBlizzardAPIForRegion(targetRegion, edition);
       const media = await targetApi.getItemMedia(targetId);
       return media?.assets?.find((asset) => asset.key === 'icon')?.file_data_id;
-    });
+    }, edition);
 
     return NextResponse.json(data, {
       headers: {

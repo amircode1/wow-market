@@ -2,6 +2,11 @@ import { create } from 'zustand';
 import { devtools, persist } from 'zustand/middleware';
 import type { Realm, UserSettings } from '@/types';
 import type { BlizzardRegion } from '@/config/blizzard';
+import {
+  FOREVER_DEFAULT_HOUSE_ID,
+  normalizeEdition,
+  type GameEdition,
+} from '@/config/editions';
 import { normalizeTimeframe, type TimeframeValue } from '@/lib/timeframes';
 
 // Realm Store
@@ -275,6 +280,69 @@ export const useRegionStore = create<RegionState>()(
       }
     ),
     { name: 'region-store' }
+  )
+);
+
+// Edition Store (Retail | WoW Forever)
+//
+// The edition is part of every market key, so it lives in its own persisted
+// store next to the region store. Switching edition must never leak retail
+// prices, names or history into the Forever view (or vice versa).
+interface EditionState {
+  selectedEdition: GameEdition;
+  /** Selected Forever auction house id (110-125), remembered per region. */
+  selectedForeverHouseByRegion: Record<BlizzardRegion, number>;
+  setEdition: (edition: GameEdition) => void;
+  setForeverHouse: (region: BlizzardRegion, houseId: number) => void;
+}
+
+export const useEditionStore = create<EditionState>()(
+  devtools(
+    persist(
+      (set) => ({
+        selectedEdition: 'retail',
+        selectedForeverHouseByRegion: {
+          us: FOREVER_DEFAULT_HOUSE_ID,
+          eu: FOREVER_DEFAULT_HOUSE_ID,
+          kr: FOREVER_DEFAULT_HOUSE_ID,
+          tw: FOREVER_DEFAULT_HOUSE_ID,
+          cn: FOREVER_DEFAULT_HOUSE_ID,
+        },
+        setEdition: (edition) => set({ selectedEdition: normalizeEdition(edition) }),
+        setForeverHouse: (region, houseId) =>
+          set((state) => ({
+            selectedForeverHouseByRegion: {
+              ...state.selectedForeverHouseByRegion,
+              [region]: houseId,
+            },
+          })),
+      }),
+      {
+        name: 'wow-market-edition',
+        version: 1,
+        partialize: (state) => ({
+          selectedEdition: state.selectedEdition,
+          selectedForeverHouseByRegion: state.selectedForeverHouseByRegion,
+        }),
+        migrate: (persistedState: any) => {
+          if (persistedState && typeof persistedState === 'object') {
+            return {
+              selectedEdition: normalizeEdition(persistedState.selectedEdition),
+              selectedForeverHouseByRegion: {
+                us: FOREVER_DEFAULT_HOUSE_ID,
+                eu: FOREVER_DEFAULT_HOUSE_ID,
+                kr: FOREVER_DEFAULT_HOUSE_ID,
+                tw: FOREVER_DEFAULT_HOUSE_ID,
+                cn: FOREVER_DEFAULT_HOUSE_ID,
+                ...(persistedState.selectedForeverHouseByRegion ?? {}),
+              },
+            };
+          }
+          return persistedState;
+        },
+      }
+    ),
+    { name: 'edition-store' }
   )
 );
 

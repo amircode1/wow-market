@@ -34,7 +34,8 @@ let lastWrittenAt = 0;
 function resolveSnapshotPath(): string | null {
   if (snapshotPath !== undefined) return snapshotPath;
   try {
-    const dir = process.env.WOW_MARKET_CACHE_DIR || path.join(process.cwd(), '.next', 'cache', 'item-name-index');
+    // `data/` survives `next build`; see item-meta-persistence.ts.
+    const dir = process.env.WOW_MARKET_CACHE_DIR || path.join(process.cwd(), 'data', 'item-name-index');
     fs.mkdir(dir, { recursive: true }).catch(() => undefined);
     snapshotPath = path.join(dir, 'names.json');
   } catch {
@@ -43,16 +44,20 @@ function resolveSnapshotPath(): string | null {
   return snapshotPath;
 }
 
-/** Loads previously learned names. Never throws; a corrupt file is discarded. */
-export async function loadNameSnapshot(): Promise<CatalogEntry[]> {
-  const file = resolveSnapshotPath();
-  if (!file) return [];
+function resolveSeedPath(): string | null {
+  try {
+    return path.join(process.cwd(), 'data', 'item-name-seed.json');
+  } catch {
+    return null;
+  }
+}
 
+async function readSnapshotFile(file: string | null): Promise<CatalogEntry[]> {
+  if (!file) return [];
   try {
     const raw = await fs.readFile(file, 'utf8');
     const parsed = JSON.parse(raw) as Snapshot;
     if (parsed?.version !== SNAPSHOT_VERSION || !Array.isArray(parsed.entries)) return [];
-
     return parsed.entries.filter(
       (entry): entry is CatalogEntry =>
         Boolean(entry) && Number.isInteger(entry.id) && typeof entry.name === 'string' && typeof entry.normalized === 'string'
@@ -60,6 +65,21 @@ export async function loadNameSnapshot(): Promise<CatalogEntry[]> {
   } catch {
     return [];
   }
+}
+
+/** Loads previously learned names. Never throws; a corrupt file is discarded. */
+export async function loadNameSnapshot(): Promise<CatalogEntry[]> {
+  const [writable, seed] = await Promise.all([
+    readSnapshotFile(resolveSnapshotPath()),
+    readSnapshotFile(resolveSeedPath()),
+  ]);
+  if (seed.length === 0) return writable;
+  if (writable.length === 0) return seed;
+
+  const byId = new Map<number, CatalogEntry>();
+  for (const entry of seed) byId.set(entry.id, entry);
+  for (const entry of writable) byId.set(entry.id, entry);
+  return [...byId.values()];
 }
 
 /**

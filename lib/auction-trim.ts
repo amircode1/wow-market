@@ -1,6 +1,7 @@
 import type { Auction, AuctionHouse, Modifier } from '@/types';
 import { categorizeItem, type ItemCategory } from '@/lib/item-categories';
 import { getCachedIconFileId, getCachedItemMeta } from '@/lib/item-meta-cache';
+import type { GameEdition } from '@/config/editions';
 
 /**
  * Auction payload trimming.
@@ -197,11 +198,11 @@ interface ItemMeta {
   * background by `scheduleMetadataHydration`, so this returns `undefined`
   * for items that have not been resolved yet.
   */
-function extractItemMeta(auction: Auction, region: string): ItemMeta | undefined {
+function extractItemMeta(auction: Auction, region: string, edition: GameEdition = 'retail'): ItemMeta | undefined {
    const itemId = auction?.item?.id;
    if (!itemId) return undefined;
 
-   const cached = getCachedItemMeta(region, itemId);
+   const cached = getCachedItemMeta(region, itemId, edition);
    if (!cached || !cached.name) return undefined;
 
    const meta: ItemMeta = { name: cached.name };
@@ -222,7 +223,8 @@ function extractItemMeta(auction: Auction, region: string): ItemMeta | undefined
 export function summarizeAuctions(
    auctions: Auction[] | undefined,
    source: 'commodities' | 'realm',
-   region = 'us'
+   region = 'us',
+   edition: GameEdition = 'retail'
 ): ItemMarketSummary[] {
    const grouped = new Map<number, Accumulator>();
 
@@ -249,7 +251,7 @@ export function summarizeAuctions(
      // Keep the first metadata blob we see. Every listing for an item repeats
      // the same object, so the first one is representative.
      if (!entry.meta) {
-       const meta = extractItemMeta(auction, region);
+       const meta = extractItemMeta(auction, region, edition);
        if (meta) entry.meta = meta;
      }
    }
@@ -295,7 +297,7 @@ export function summarizeAuctions(
 
      // The icon file id lives in its own cache, because resolving an icon
      // costs a second upstream request per item.
-     const fileDataId = getCachedIconFileId(region, id);
+     const fileDataId = getCachedIconFileId(region, id, edition);
      if (fileDataId) summary.fileDataId = fileDataId;
 
      summaries.push(summary);
@@ -369,17 +371,19 @@ export function summarizeCategories(summaries: ItemMarketSummary[]): CategorySum
 /** Summarizes a realm auction house. */
 export function summarizeAuctionHouse(
    house: AuctionHouse | null | undefined,
-   region = 'us'
+   region = 'us',
+   edition: GameEdition = 'retail'
 ): SummarizedMarket {
-   const summaries = summarizeAuctions(house?.auctions, 'realm', region);
+   const summaries = summarizeAuctions(house?.auctions, 'realm', region, edition);
    return { summaries, categories: summarizeCategories(summaries), generatedAt: Date.now() };
 }
 
 /** Summarizes a commodities response. */
 export function summarizeCommodities(
    data: { auctions?: Auction[] } | null | undefined,
-   region = 'us'
+   region = 'us',
+   edition: GameEdition = 'retail'
 ): SummarizedMarket {
-   const summaries = summarizeAuctions(data?.auctions, 'commodities', region);
+   const summaries = summarizeAuctions(data?.auctions, 'commodities', region, edition);
    return { summaries, categories: summarizeCategories(summaries), generatedAt: Date.now() };
 }

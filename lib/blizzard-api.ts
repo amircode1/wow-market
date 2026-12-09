@@ -1,5 +1,13 @@
 import axios, { AxiosInstance } from 'axios';
 import { getBlizzardConfig } from '@/config/blizzard';
+import {
+  FOREVER_DEFAULT_RULESET_ID,
+  dynamicNamespace,
+  itemNamespacesFor,
+  normalizeEdition,
+  staticNamespace,
+  type GameEdition,
+} from '@/config/editions';
 import type {
   ConnectedRealm,
   Auction,
@@ -76,6 +84,7 @@ const globalRateLimiter = new RateLimiter();
 
 class BlizzardAPIClient {
   private region: string;
+  private edition: GameEdition;
   private accessToken: string;
   private axiosInstance: AxiosInstance;
   private oauthUrl: string;
@@ -88,10 +97,18 @@ class BlizzardAPIClient {
   private responseCache = new Map<string, { value: unknown; expires: number }>();
   /** In-flight GETs, so duplicate concurrent requests share one upstream call. */
   private inFlight = new Map<string, Promise<unknown>>();
+  /**
+   * The version-pinned Forever static namespace, discovered from a response
+   * `self` href. Plain `static-forever-{region}` returned 403 in pre-launch
+   * probes while the versioned form worked, so the versioned namespace is
+   * preferred when it has been discovered.
+   */
+  private foreverStaticNamespace: string | null = null;
 
-  constructor(regionOverride?: string) {
+  constructor(regionOverride?: string, editionOverride?: GameEdition) {
     const config = getBlizzardConfig(regionOverride as any);
     this.region = config.region;
+    this.edition = normalizeEdition(editionOverride);
     this.baseUrl = config.baseUrl;
     this.accessToken = config.accessToken;
     this.oauthUrl = config.oauthUrl;
@@ -120,6 +137,43 @@ class BlizzardAPIClient {
     this.accessToken = config.accessToken;
     // Update axios instance base URL
     this.axiosInstance.defaults.baseURL = this.baseUrl;
+  }
+
+  /** The edition this client talks to. */
+  getEdition(): GameEdition {
+    return this.edition;
+  }
+
+  /** The dynamic namespace for this client's edition + region. */
+  private dynamicNs(): string {
+    return dynamicNamespace(this.edition, this.region);
+  }
+
+  /** The static namespace for this client's edition + region. */
+  private staticNs(): string {
+    if (this.edition === 'forever' && this.foreverStaticNamespace) {
+      return this.foreverStaticNamespace;
+    }
+    return staticNamespace(this.edition, this.region);
+  }
+
+  /**
+   * Learns the version-pinned Forever static namespace from a response.
+   *
+   * Blizzard responses carry a `self` href containing the namespace that was
+   * actually used (e.g. `static-1.60.1_70399-forever-tw`). Remembering it
+   * means later item/media lookups use the namespace that is known to work
+   * instead of guessing.
+   */
+  private learnForeverStaticNamespace(payload: unknown): void {
+    if (this.edition !== 'forever' || this.foreverStaticNamespace) return;
+    const href = (payload as { _links?: { self?: { href?: string } } })?._links?.self?.href;
+    if (!href) return;
+    const match = /namespace=([^&]+)/.exec(href);
+    const ns = match?.[1];
+    if (ns && ns.includes('-forever-')) {
+      this.foreverStaticNamespace = decodeURIComponent(ns);
+    }
   }
 
   private async fetchToken(): Promise<string> {
@@ -221,7 +275,7 @@ class BlizzardAPIClient {
    * Failures are never cached, so a transient upstream error doesn't stick.
    */
   private async request<T>(endpoint: string, params: Record<string, any> = {}): Promise<T> {
-    const key = `${this.region}|${endpoint}|${JSON.stringify(params, Object.keys(params).sort())}`;
+    const key = `${this.edition}|${this.region}|${endpoint}|${JSON.stringify(params, Object.keys(params).sort())}`;
 
     const cached = this.responseCache.get(key);
     if (cached && cached.expires > Date.now()) {
@@ -262,7 +316,9 @@ class BlizzardAPIClient {
               expires: Date.now() + this.cacheTtlFor(endpoint, params),
             });
           }
-  
+
+          this.learnForeverStaticNamespace(response.data);
+
           return response.data;
       } catch (error: any) {
         const status = error?.response?.status;
@@ -320,19 +376,19 @@ class BlizzardAPIClient {
   // Public API methods
   async getConnectedRealms() {
     return this.request<{ connected_realms: Array<{ href: string }> }>('/data/wow/connected-realm/index', {
-      namespace: `dynamic-${this.region}`,
+      namespace: this.dynamicNs(),
     });
   }
 
   async getConnectedRealmDetails(realmId: number) {
     return this.request<ConnectedRealm>(`/data/wow/connected-realm/${realmId}`, {
-      namespace: `dynamic-${this.region}`,
+      namespace: this.dynamicNs(),
     });
   }
 
   async getAuctions(connectedRealmId: number) {
     return this.request<AuctionHouse>(`/data/wow/connected-realm/${connectedRealmId}/auctions`, {
-      namespace: `dynamic-${this.region}`,
+      namespace: this.dynamicNs(),
     });
   }
 
@@ -344,15 +400,64 @@ class BlizzardAPIClient {
     return this.request<{ auctions: Auction[] }>(
       `/data/wow/auctions/commodities`,
       {
-        namespace: `dynamic-${this.region}`,
+        namespace: this.dynamicNs(),
       }
     );
   }
 
   async getWowTokenPrice() {
     return this.request<WowTokenPrice>('/data/wow/token/index', {
-      namespace: `dynamic-${this.region}`,
+      namespace: this.dynamicNs(),
     });
+  }
+
+  // --- WoW Forever -------------------------------------------------------
+  //
+  // Forever has no realms. The market is organised by ruleset (PvP, Normal,
+  // RP, Hardcore, RP PvP) and 15 auction houses with fixed ids. The ruleset
+  // id in the path does not filter the data — every ruleset lists the same
+  // houses — so each house is fetched once per region with a fixed ruleset
+  // id. The trailing slash on the index endpoint is required (404 without).
+
+  /** The ruleset index for this region (`dynamic-forever-{region}`). */
+  async getForeverRulesets() {
+    return this.request<{ rulesets: Array<{ href: string }> }>('/data/wow/ruleset/index', {
+      namespace: this.dynamicNs(),
+    });
+  }
+
+  /** One ruleset by id, with its auction-house links. */
+  async getForeverRuleset(rulesetId: number) {
+    return this.request<Record<string, unknown>>(`/data/wow/ruleset/${rulesetId}`, {
+      namespace: this.dynamicNs(),
+    });
+  }
+
+  /**
+   * Non-stackable listings for one Forever auction house.
+   *
+   * `GET /data/wow/ruleset/{id}/auctions/{houseId}` — note there is no
+   * trailing slash here; only the index endpoint requires one.
+   */
+  async getForeverAuctions(houseId: number, rulesetId = FOREVER_DEFAULT_RULESET_ID) {
+    return this.request<AuctionHouse>(
+      `/data/wow/ruleset/${rulesetId}/auctions/${houseId}`,
+      { namespace: this.dynamicNs() }
+    );
+  }
+
+  /**
+   * Stackable (commodity) listings for one Forever auction house.
+   *
+   * `GET /data/wow/ruleset/{id}/auctions/{houseId}/commodities` — unlike
+   * Retail's region-wide commodities endpoint, Forever commodities are
+   * per-house and the payload key is `auctions`, not `commodities`.
+   */
+  async getForeverCommodities(houseId: number, rulesetId = FOREVER_DEFAULT_RULESET_ID) {
+    return this.request<{ auctions: Auction[] }>(
+      `/data/wow/ruleset/${rulesetId}/auctions/${houseId}/commodities`,
+      { namespace: this.dynamicNs() }
+    );
   }
 
   /**
@@ -371,7 +476,7 @@ class BlizzardAPIClient {
     }
 
     const params: Record<string, any> = {
-      namespace: `static-${this.region}`,
+      namespace: this.staticNs(),
       orderby: 'name',
       _page: String(page),
       _pageSize: String(pageSize),
@@ -393,7 +498,7 @@ class BlizzardAPIClient {
 
   async getItemDetails(itemId: number) {
     return this.request<Item>(`/data/wow/item/${itemId}`, {
-      namespace: `static-${this.region}`,
+      namespace: this.staticNs(),
     });
   }
 
@@ -426,12 +531,17 @@ class BlizzardAPIClient {
   /**
    * The namespaces an item may live in, in the order they are tried.
    *
-   * `static-{region}` is the current retail catalogue and `static-classic-
-   * {region}` is Classic Era. Both are needed because the auction house lists
-   * items from either flavour and does not say which.
+   * Retail: `static-{region}` (live) then `static-classic-{region}` (Classic
+   * Era), because the auction house lists items from either flavour and does
+   * not say which. Forever: `static-forever-{region}` first, then the retail
+   * catalogue as a display-name fallback only.
    */
   private itemNamespaces(): string[] {
-    return [`static-${this.region}`, `static-classic-${this.region}`];
+    const namespaces = itemNamespacesFor(this.edition, this.region);
+    if (this.edition === 'forever' && this.foreverStaticNamespace) {
+      return [this.foreverStaticNamespace, ...namespaces];
+    }
+    return namespaces;
   }
 
   async getItemMedia(itemId: number) {
@@ -451,15 +561,41 @@ class BlizzardAPIClient {
 
   async getRecipe(recipeId: number) {
     return this.request<Recipe>(`/data/wow/recipe/${recipeId}`, {
-      namespace: `static-${this.region}`,
+      namespace: this.staticNs(),
     });
   }
 
   async searchRecipes(query: string) {
     return this.request<SearchResponse<Recipe>>('/data/wow/search/recipe', {
-      namespace: `static-${this.region}`,
+      namespace: this.staticNs(),
       'name.en_US': query,
     });
+  }
+
+  /**
+   * Display metadata for a Forever item that the Forever catalogue does not
+   * carry.
+   *
+   * Roughly 43% of Forever auctioned item ids 404 in `static-forever-*`
+   * (community probes, Nov 2026). Wowhead's Forever tooltip service is the
+   * fallback the existing Forever tools use: it returns name, quality and
+   * icon for the id. The result is cached by the caller (the item-meta
+   * cache), so this is a low-frequency, build-time-style lookup — never a
+   * per-request hot path.
+   */
+  async getForeverWowheadTooltip(itemId: number): Promise<{ name?: string; quality?: string } | undefined> {
+    try {
+      const response = await axios.get<Record<string, unknown>>(
+        `https://nether.wowhead.com/forever/enus/tooltip/item/${itemId}`,
+        { timeout: 8000, headers: { Accept: 'application/json' } }
+      );
+      const data = response.data ?? {};
+      const name = typeof data.name === 'string' ? data.name : undefined;
+      const quality = typeof data.quality === 'string' ? data.quality : undefined;
+      return name ? { name, quality } : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   // Utility methods

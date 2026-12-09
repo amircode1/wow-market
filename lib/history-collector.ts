@@ -18,6 +18,7 @@
 import { getBlizzardAPIForRegion } from '@/lib/blizzard-api-helper';
 import { summarizeAuctions } from '@/lib/auction-trim';
 import { saveSnapshots, buildScope, type HistoryRow } from '@/lib/price-history-store';
+import { FOREVER_DEFAULT_HOUSE_ID } from '@/config/editions';
 import type { ItemMarketSummary } from '@/lib/auction-trim';
 
 /** How often the collector polls Blizzard. */
@@ -50,6 +51,8 @@ const DEFAULT_REGION = 'us';
 export interface CollectorConfig {
   region: string;
   realmId: number;
+  /** Forever auction house to poll (110-125). */
+  foreverHouseId: number;
   intervalMs: number;
 }
 
@@ -123,11 +126,16 @@ let runInFlight = false;
 function resolveConfig(): CollectorConfig {
   const region = (process.env.WOW_MARKET_HISTORY_REGION || DEFAULT_REGION).toLowerCase();
   const realmId = parseInt(process.env.WOW_MARKET_HISTORY_REALM_ID || '', 10);
+  const foreverHouseId = parseInt(process.env.WOW_MARKET_HISTORY_FOREVER_HOUSE_ID || '', 10);
   const interval = parseInt(process.env.WOW_MARKET_HISTORY_INTERVAL_MS || '', 10);
 
   return {
     region: region || DEFAULT_REGION,
     realmId: Number.isFinite(realmId) && realmId > 0 ? realmId : DEFAULT_REALM_ID,
+    foreverHouseId:
+      Number.isFinite(foreverHouseId) && foreverHouseId > 0
+        ? foreverHouseId
+        : FOREVER_DEFAULT_HOUSE_ID,
     intervalMs: Number.isFinite(interval) && interval > 0 ? interval : COLLECT_INTERVAL_MS,
   };
 }
@@ -194,6 +202,7 @@ export async function runCollection(): Promise<number> {
 
   let realmRows: HistoryRow[] = [];
   let commodityRows: HistoryRow[] = [];
+  let foreverRows: HistoryRow[] = [];
 
   // 1. The realm's auction house.
   try {
@@ -221,11 +230,37 @@ export async function runCollection(): Promise<number> {
     console.error('[history] commodities collection failed:', errorMessage(error));
   }
 
-  if (realmRows.length === 0 && commodityRows.length === 0) {
+  // 3. One WoW Forever auction house (both halves), under its own scope so
+  //    Forever history can never be merged into a retail series.
+  try {
+    const foreverApi = getBlizzardAPIForRegion(config.region, 'forever');
+    const [houseRaw, commoditiesRaw] = await Promise.all([
+      foreverApi.getForeverAuctions(config.foreverHouseId).catch(() => ({ auctions: [] })),
+      foreverApi.getForeverCommodities(config.foreverHouseId).catch(() => ({ auctions: [] })),
+    ]);
+    const nonStackable = summarizeAuctions(houseRaw?.auctions, 'realm', config.region, 'forever');
+    const stackable = summarizeAuctions(commoditiesRaw?.auctions, 'commodities', config.region, 'forever');
+    const byId = new Map<number, ItemMarketSummary>();
+    for (const summary of [...stackable, ...nonStackable]) {
+      const existing = byId.get(summary.id);
+      if (!existing || summary.marketPrice < existing.marketPrice) {
+        byId.set(summary.id, summary);
+      }
+    }
+    foreverRows = summariesToRows(
+      [...byId.values()],
+      buildScope(config.region, 'forever', config.foreverHouseId),
+      timestamp
+    );
+  } catch (error) {
+    console.error('[history] Forever auction collection failed:', errorMessage(error));
+  }
+
+  if (realmRows.length === 0 && commodityRows.length === 0 && foreverRows.length === 0) {
     throw new Error('no market data was returned by either source');
   }
 
-  const written = await saveSnapshots([...realmRows, ...commodityRows]);
+  const written = await saveSnapshots([...realmRows, ...commodityRows, ...foreverRows]);
   return written;
 }
 

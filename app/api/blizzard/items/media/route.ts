@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getBlizzardAPIForRegion } from '@/lib/blizzard-api-helper';
 import { isValidRegion } from '@/config/blizzard';
+import { normalizeEdition } from '@/config/editions';
 import { cacheIconFileIds } from '@/lib/item-meta-cache';
 
 /**
@@ -27,6 +28,7 @@ export async function GET(request: NextRequest) {
     const { searchParams } = new URL(request.url);
     const regionParam = searchParams.get('region') || 'us';
     const region = isValidRegion(regionParam) ? regionParam : 'us';
+    const edition = normalizeEdition(searchParams.get('edition'));
 
     const raw = searchParams.get('ids') ?? '';
     const ids = raw
@@ -50,7 +52,7 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    const api = getBlizzardAPIForRegion(region);
+    const api = getBlizzardAPIForRegion(region, edition);
 
     const icons: Record<string, string> = {};
     const fileIds: Record<string, number> = {};
@@ -78,7 +80,7 @@ export async function GET(request: NextRequest) {
       id: Number(id),
       fileDataId,
     }));
-    if (resolved.length > 0) cacheIconFileIds(region, resolved);
+    if (resolved.length > 0) cacheIconFileIds(region, resolved, edition);
 
     return NextResponse.json(
       { icons, fileIds },

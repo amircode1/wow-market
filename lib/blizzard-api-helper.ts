@@ -1,6 +1,7 @@
 import { NextRequest } from 'next/server';
 import { BlizzardAPIClient } from '@/lib/blizzard-api';
 import { isValidRegion } from '@/config/blizzard';
+import { normalizeEdition, type GameEdition } from '@/config/editions';
 
 /**
  * Shared per-region Blizzard API client instances.
@@ -14,36 +15,44 @@ import { isValidRegion } from '@/config/blizzard';
  */
 const clients = new Map<string, BlizzardAPIClient>();
 
+function clientKey(region: string, edition: GameEdition): string {
+  return `${edition}|${region}`;
+}
+
 export function getBlizzardAPI(request?: NextRequest): BlizzardAPIClient {
   let region = 'us';
+  let edition: GameEdition = 'retail';
 
   if (request) {
     const { searchParams } = new URL(request.url);
     const regionParam = searchParams.get('region') || 'us';
     region = isValidRegion(regionParam) ? regionParam : 'us';
+    edition = normalizeEdition(searchParams.get('edition'));
   }
 
-  let client = clients.get(region);
+  const key = clientKey(region, edition);
+  let client = clients.get(key);
   if (!client) {
-    client = new BlizzardAPIClient(region);
-    clients.set(region, client);
+    client = new BlizzardAPIClient(region, edition);
+    clients.set(key, client);
   }
   return client;
 }
 
 /**
- * The shared client for a region, without needing a request object.
+ * The shared client for a region + edition, without needing a request object.
  *
  * The background metadata hydrator runs outside any request, so it needs
  * direct access to the cached client — and therefore to the cached OAuth
  * token.
  */
-export function getBlizzardAPIForRegion(region: string): BlizzardAPIClient {
+export function getBlizzardAPIForRegion(region: string, edition: GameEdition = 'retail'): BlizzardAPIClient {
   const normalized = isValidRegion(region) ? region : 'us';
-  let client = clients.get(normalized);
+  const key = clientKey(normalized, edition);
+  let client = clients.get(key);
   if (!client) {
-    client = new BlizzardAPIClient(normalized);
-    clients.set(normalized, client);
+    client = new BlizzardAPIClient(normalized, edition);
+    clients.set(key, client);
   }
   return client;
 }

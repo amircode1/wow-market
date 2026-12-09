@@ -1,7 +1,8 @@
 import { useQuery, useMutation, useQueryClient, useInfiniteQuery } from '@tanstack/react-query';
 import { useMemo } from 'react';
 import { CacheManager } from '@/lib/database';
-import { useRegionStore, useRealmStore } from '@/store';
+import { useEditionStore, useRegionStore, useRealmStore } from '@/store';
+import { FOREVER_DEFAULT_HOUSE_ID, type GameEdition } from '@/config/editions';
 import { getAuctionUnitPrice, makePriceSnapshot } from '@/lib/market-data';
 import type { ItemMarketSummary, SummarizedMarket } from '@/lib/auction-trim';
 import type { 
@@ -82,11 +83,16 @@ export function calculateItemPrices(
 }
 
 // Query Keys
+//
+// The edition is part of every market key: retail and Forever prices, names
+// and histories are different data and must never share a cache entry.
 export const queryKeys = {
   realms: ['realms'] as const,
   realmDetails: (id: number) => ['realms', id] as const,
   auctions: (realmId: number) => ['auctions', realmId] as const,
   commodities: ['commodities'] as const,
+  foreverAuctions: (houseId: number) => ['forever-auctions', houseId] as const,
+  foreverRulesets: ['forever-rulesets'] as const,
   itemDetails: (id: number) => ['items', id] as const,
   itemMedia: (id: number) => ['items', id, 'media'] as const,
   itemSearch: (query: string, page: number) => ['items', 'search', query, page] as const,
@@ -132,14 +138,15 @@ export function useRealmDetails(realmId: number) {
 // and computed min/median/mean, so that work moved to the server.
 export function useAuctionData(realmId: number) {
   const { selectedRegion } = useRegionStore();
+  const { selectedEdition } = useEditionStore();
   return useQuery({
-    queryKey: [...queryKeys.auctions(realmId), selectedRegion],
+    queryKey: [...queryKeys.auctions(realmId), selectedRegion, selectedEdition],
     queryFn: async () => {
-      const response = await fetch(`/api/blizzard/auctions/${realmId}?region=${selectedRegion}`);
+      const response = await fetch(`/api/blizzard/auctions/${realmId}?region=${selectedRegion}&edition=${selectedEdition}`);
       if (!response.ok) throw new Error('Failed to fetch auctions');
       return response.json() as Promise<SummarizedMarket>;
     },
-    enabled: !!realmId,
+    enabled: !!realmId && selectedEdition === 'retail',
     staleTime: 5 * 60 * 1000, // 5 minutes
     refetchInterval: 5 * 60 * 1000, // Auto-refetch every 5 minutes
     refetchOnWindowFocus: true,
@@ -148,17 +155,67 @@ export function useAuctionData(realmId: number) {
 
 export function useCommoditiesData(enabled = true) {
   const { selectedRegion } = useRegionStore();
+  const { selectedEdition } = useEditionStore();
   return useQuery({
-    queryKey: [...queryKeys.commodities, selectedRegion],
+    queryKey: [...queryKeys.commodities, selectedRegion, selectedEdition],
     queryFn: async () => {
-      const response = await fetch(`/api/blizzard/commodities?region=${selectedRegion}`);
+      const response = await fetch(`/api/blizzard/commodities?region=${selectedRegion}&edition=${selectedEdition}`);
       if (!response.ok) throw new Error('Failed to fetch commodities');
       return response.json() as Promise<SummarizedMarket>;
     },
     staleTime: 5 * 60 * 1000,
     refetchInterval: 5 * 60 * 1000,
     refetchOnWindowFocus: true,
-    enabled,
+    enabled: enabled && selectedEdition === 'retail',
+  });
+}
+
+/**
+ * One WoW Forever auction house (non-stackables + commodities merged).
+ *
+ * Forever snapshots update roughly hourly upstream, so the client cache is
+ * longer than retail's and there is no 5-minute polling churn.
+ */
+export function useForeverAuctions(houseId?: number) {
+  const { selectedRegion } = useRegionStore();
+  const { selectedEdition, selectedForeverHouseByRegion } = useEditionStore();
+  const resolvedHouseId =
+    houseId ?? selectedForeverHouseByRegion[selectedRegion] ?? FOREVER_DEFAULT_HOUSE_ID;
+
+  return useQuery({
+    queryKey: [...queryKeys.foreverAuctions(resolvedHouseId), selectedRegion],
+    queryFn: async () => {
+      const response = await fetch(
+        `/api/blizzard/forever/auctions/${resolvedHouseId}?region=${selectedRegion}`
+      );
+      if (!response.ok) throw new Error('Failed to fetch Forever auctions');
+      return response.json() as Promise<SummarizedMarket>;
+    },
+    enabled: selectedEdition === 'forever',
+    staleTime: 15 * 60 * 1000,
+    refetchInterval: 15 * 60 * 1000,
+    refetchOnWindowFocus: true,
+  });
+}
+
+/** Forever rulesets + the fixed auction-house catalogue for a region. */
+export function useForeverRulesets() {
+  const { selectedRegion } = useRegionStore();
+  const { selectedEdition } = useEditionStore();
+  return useQuery({
+    queryKey: [...queryKeys.foreverRulesets, selectedRegion],
+    queryFn: async () => {
+      const response = await fetch(`/api/blizzard/forever/rulesets?region=${selectedRegion}`);
+      if (!response.ok) throw new Error('Failed to fetch Forever rulesets');
+      return response.json() as Promise<{
+        edition: GameEdition;
+        region: string;
+        rulesets: Array<{ id: number; name?: string; status?: string }>;
+        houses: Array<{ id: number; faction: string; ruleset: string; label: string }>;
+      }>;
+    },
+    enabled: selectedEdition === 'forever',
+    staleTime: 60 * 60 * 1000,
   });
 }
 
@@ -176,24 +233,27 @@ export function useItemPriceIndex(data: SummarizedMarket | undefined) {
 
 export function useWowTokenPrice() {
   const { selectedRegion } = useRegionStore();
+  const { selectedEdition } = useEditionStore();
   return useQuery({
-    queryKey: ['wow-token', selectedRegion],
+    queryKey: ['wow-token', selectedRegion, selectedEdition],
     queryFn: async () => {
-      const response = await fetch(`/api/blizzard/token?region=${selectedRegion}`);
+      const response = await fetch(`/api/blizzard/token?region=${selectedRegion}&edition=${selectedEdition}`);
       if (!response.ok) throw new Error('Failed to fetch WoW Token price');
       return response.json() as Promise<WowTokenPrice>;
     },
     staleTime: 5 * 60 * 1000,
     refetchInterval: 5 * 60 * 1000,
     refetchOnWindowFocus: true,
+    enabled: selectedEdition === 'retail',
   });
 }
 
 // Items
 export function useItemDetails(itemId: number) {
   const { selectedRegion } = useRegionStore();
+  const { selectedEdition } = useEditionStore();
   return useQuery({
-    queryKey: [...queryKeys.itemDetails(itemId), selectedRegion],
+    queryKey: [...queryKeys.itemDetails(itemId), selectedRegion, selectedEdition],
     queryFn: async () => {
       try {
         const cached = await CacheManager.getCachedItem(itemId);
@@ -201,7 +261,7 @@ export function useItemDetails(itemId: number) {
       } catch {
         // Continue with the network request if local cache is unavailable.
       }
-      const response = await fetch(`/api/blizzard/items/${itemId}?region=${selectedRegion}`);
+      const response = await fetch(`/api/blizzard/items/${itemId}?region=${selectedRegion}&edition=${selectedEdition}`);
       if (!response.ok) throw new Error('Failed to fetch item details');
       const item = await response.json() as Item;
       await CacheManager.cacheItem(item).catch(() => undefined);
@@ -214,8 +274,9 @@ export function useItemDetails(itemId: number) {
 
 export function useItemMedia(itemId: number) {
   const { selectedRegion } = useRegionStore();
+  const { selectedEdition } = useEditionStore();
   return useQuery({
-    queryKey: [...queryKeys.itemMedia(itemId), selectedRegion],
+    queryKey: [...queryKeys.itemMedia(itemId), selectedRegion, selectedEdition],
     queryFn: async () => {
       try {
         const cached = await CacheManager.getCachedItemMedia(itemId);
@@ -223,7 +284,7 @@ export function useItemMedia(itemId: number) {
       } catch {
         // Continue with the network request if local cache is unavailable.
       }
-      const response = await fetch(`/api/blizzard/items/${itemId}/media?region=${selectedRegion}`);
+      const response = await fetch(`/api/blizzard/items/${itemId}/media?region=${selectedRegion}&edition=${selectedEdition}`);
       if (!response.ok) throw new Error('Failed to fetch item media');
       const media = await response.json() as ItemMedia;
       await CacheManager.cacheItemMedia(itemId, media).catch(() => undefined);
@@ -236,10 +297,11 @@ export function useItemMedia(itemId: number) {
 
 export function useItemSearch(query: string, page: number = 1) {
   const { selectedRegion } = useRegionStore();
+  const { selectedEdition } = useEditionStore();
   return useQuery({
-    queryKey: [...queryKeys.itemSearch(query, page), selectedRegion],
+    queryKey: [...queryKeys.itemSearch(query, page), selectedRegion, selectedEdition],
     queryFn: async () => {
-      const response = await fetch(`/api/blizzard/items/search?q=${encodeURIComponent(query)}&page=${page}&region=${selectedRegion}`);
+      const response = await fetch(`/api/blizzard/items/search?q=${encodeURIComponent(query)}&page=${page}&region=${selectedRegion}&edition=${selectedEdition}`);
       if (!response.ok) throw new Error('Failed to search items');
       return response.json() as Promise<SearchResponse<ItemSearchResultItem>>;
     },
@@ -250,12 +312,13 @@ export function useItemSearch(query: string, page: number = 1) {
 
 export function useInfiniteItemSearch(query: string) {
   const { selectedRegion } = useRegionStore();
+  const { selectedEdition } = useEditionStore();
   const trimmed = query.trim();
   return useInfiniteQuery({
-    queryKey: [...queryKeys.itemSearch(trimmed, 1), 'infinite', selectedRegion],
+    queryKey: [...queryKeys.itemSearch(trimmed, 1), 'infinite', selectedRegion, selectedEdition],
     queryFn: async ({ pageParam, signal }) => {
       const response = await fetch(
-        `/api/blizzard/items/search?q=${encodeURIComponent(trimmed)}&page=${pageParam}&region=${selectedRegion}`,
+        `/api/blizzard/items/search?q=${encodeURIComponent(trimmed)}&page=${pageParam}&region=${selectedRegion}&edition=${selectedEdition}`,
         { signal }
       );
       if (!response.ok) throw new Error('Failed to search items');
@@ -274,11 +337,12 @@ export function useInfiniteItemSearch(query: string) {
 // Recipes
 export function useRecipe(recipeId: number) {
   const { selectedRegion } = useRegionStore();
+  const { selectedEdition } = useEditionStore();
   return useQuery({
-    queryKey: [...queryKeys.recipe(recipeId), selectedRegion],
+    queryKey: [...queryKeys.recipe(recipeId), selectedRegion, selectedEdition],
     queryFn: async () => {
       // BUG FIX: region param was missing so recipes always came from 'us'.
-      const response = await fetch(`/api/blizzard/recipes/${recipeId}?region=${selectedRegion}`);
+      const response = await fetch(`/api/blizzard/recipes/${recipeId}?region=${selectedRegion}&edition=${selectedEdition}`);
       if (!response.ok) throw new Error('Failed to fetch recipe');
       return response.json() as Promise<Recipe>;
     },
@@ -312,16 +376,22 @@ export function usePriceHistory(
   itemId: number,
   realmId: number,
   limit?: number,
-  source: 'realm' | 'commodities' = 'realm'
+  source: 'realm' | 'commodities' | 'forever' = 'realm'
 ) {
   const { selectedRegion } = useRegionStore();
+  const { selectedEdition, selectedForeverHouseByRegion } = useEditionStore();
 
   // The scope is the market the series belongs to. It has to match the
   // server's scope exactly, otherwise the two histories would never be
   // merged and the chart would only ever show one of them.
-  const scope = source === 'commodities'
-    ? `${selectedRegion}:commodities`
-    : `${selectedRegion}:realm:${realmId}`;
+  const foreverHouseId =
+    selectedForeverHouseByRegion[selectedRegion] ?? FOREVER_DEFAULT_HOUSE_ID;
+  const scope =
+    selectedEdition === 'forever' || source === 'forever'
+      ? `${selectedRegion}:forever:${foreverHouseId}`
+      : source === 'commodities'
+        ? `${selectedRegion}:commodities`
+        : `${selectedRegion}:realm:${realmId}`;
 
   return useQuery({
     queryKey: [...queryKeys.priceHistory(itemId, realmId), scope],
@@ -333,13 +403,16 @@ export function usePriceHistory(
 
       // The server store is the important one, but a failure there must not
       // wipe out the local history — so it degrades to an empty list.
-      const remote = await fetchServerHistory(itemId, realmId, limit, source, selectedRegion);
+      const remote = await fetchServerHistory(itemId, realmId, limit, source, selectedRegion, selectedEdition);
 
       return mergeSnapshots(local, remote, limit);
     },
     // The commodities house is region-wide, so its history exists even when
     // no realm has been selected. The realm house obviously needs a realm.
-    enabled: !!itemId && (source === 'commodities' || !!realmId),
+    // Forever houses need no realm at all.
+    enabled:
+      !!itemId &&
+      (selectedEdition === 'forever' || source === 'commodities' || source === 'forever' || !!realmId),
     // Deliberately short. This reads a local IndexedDB store that the market
     // collector writes to continuously, so a long staleTime just means a chart
     // that stays empty long after its data exists.
@@ -358,14 +431,16 @@ async function fetchServerHistory(
   itemId: number,
   realmId: number,
   limit: number | undefined,
-  source: 'realm' | 'commodities',
-  region: string
+  source: 'realm' | 'commodities' | 'forever',
+  region: string,
+  edition: GameEdition = 'retail'
 ): Promise<PriceSnapshot[]> {
   try {
     const params = new URLSearchParams({
       realmId: String(realmId),
       source,
       region,
+      edition,
       limit: String(limit ?? 1000),
     });
     const response = await fetch(`/api/blizzard/history/${itemId}?${params.toString()}`);
@@ -405,8 +480,9 @@ function mergeSnapshots(
 export function useItemPrices(itemId: number) {
   const { selectedRegion } = useRegionStore();
   const { selectedRealmByRegion } = useRealmStore();
+  const { selectedEdition } = useEditionStore();
   const selectedRealmId = selectedRealmByRegion[selectedRegion] ?? null;
-  
+
   // First get the auction house data
   const {
     data: auctionHouse,
@@ -418,6 +494,7 @@ export function useItemPrices(itemId: number) {
     isLoading: commoditiesLoading,
     error: commoditiesError,
   } = useCommoditiesData();
+  const foreverQuery = useForeverAuctions();
 
   // Derive prices directly from the latest auction query data. A nested
   // useQuery here used to keep a separate 5-minute cache, so a refreshed
@@ -443,6 +520,11 @@ export function useItemPrices(itemId: number) {
       };
     };
 
+    if (selectedEdition === 'forever') {
+      const forever = foreverQuery.data?.summaries?.find((entry) => entry.id === itemId);
+      return fromSummary(forever, 'realm');
+    }
+
     // Prefer commodities when available (trade goods are region-wide).
     const commodity = commodities?.summaries?.find((entry) => entry.id === itemId);
     if (commodity) return fromSummary(commodity, 'commodities');
@@ -451,12 +533,18 @@ export function useItemPrices(itemId: number) {
       ? auctionHouse?.summaries?.find((entry) => entry.id === itemId)
       : undefined;
     return fromSummary(realm, 'realm');
-  }, [auctionHouse, commodities, itemId, selectedRealmId]);
+  }, [auctionHouse, commodities, foreverQuery.data, itemId, selectedRealmId, selectedEdition]);
 
   return {
     data: prices,
-    isLoading: auctionsLoading || commoditiesLoading,
-    error: auctionsError || commoditiesError || null,
+    isLoading:
+      selectedEdition === 'forever'
+        ? foreverQuery.isLoading
+        : auctionsLoading || commoditiesLoading,
+    error:
+      selectedEdition === 'forever'
+        ? foreverQuery.error
+        : auctionsError || commoditiesError || null,
   };
 }
 
@@ -489,12 +577,13 @@ export interface ItemListingsResponse {
 export function useItemListings(itemId: number, source: 'realm' | 'commodities' = 'realm') {
   const { selectedRegion } = useRegionStore();
   const { selectedRealmByRegion } = useRealmStore();
+  const { selectedEdition } = useEditionStore();
   const selectedRealmId = selectedRealmByRegion[selectedRegion] ?? null;
 
   return useQuery({
-    queryKey: ['item-listings', itemId, source, selectedRealmId, selectedRegion],
+    queryKey: ['item-listings', itemId, source, selectedRealmId, selectedRegion, selectedEdition],
     queryFn: async () => {
-      if (source === 'realm' && !selectedRealmId) {
+      if (source === 'realm' && !selectedRealmId && selectedEdition === 'retail') {
         return {
           itemId,
           source,
@@ -506,12 +595,12 @@ export function useItemListings(itemId: number, source: 'realm' | 'commodities' 
       }
       const realmSegment = source === 'realm' ? selectedRealmId : 0;
       const response = await fetch(
-        `/api/blizzard/listings/${realmSegment}/${itemId}?region=${selectedRegion}&source=${source}`
+        `/api/blizzard/listings/${realmSegment}/${itemId}?region=${selectedRegion}&source=${source}&edition=${selectedEdition}`
       );
       if (!response.ok) throw new Error('Failed to fetch item listings');
       return response.json() as Promise<ItemListingsResponse>;
     },
-    enabled: !!itemId && (source === 'commodities' || !!selectedRealmId),
+    enabled: !!itemId && (selectedEdition === 'forever' || source === 'commodities' || !!selectedRealmId),
     staleTime: 5 * 60 * 1000,
   });
 }
@@ -572,20 +661,21 @@ export function useItemIconHighRes(itemId: number): string | undefined {
 export function usePrefetchItemDetails() {
   const queryClient = useQueryClient();
   const { selectedRegion } = useRegionStore();
-  
+  const { selectedEdition } = useEditionStore();
+
   return (itemId: number) => {
     queryClient.prefetchQuery({
       // BUG FIX: prefetch keys were missing the selectedRegion suffix used by
       // the main hooks, so prefetched data was never matched/reused.
-      queryKey: [...queryKeys.itemDetails(itemId), selectedRegion],
+      queryKey: [...queryKeys.itemDetails(itemId), selectedRegion, selectedEdition],
       queryFn: async () => {
         const cached = await CacheManager.getCachedItem(itemId);
         if (cached) return cached;
-        
-        const response = await fetch(`/api/blizzard/items/${itemId}?region=${selectedRegion}`);
+
+        const response = await fetch(`/api/blizzard/items/${itemId}?region=${selectedRegion}&edition=${selectedEdition}`);
         if (!response.ok) throw new Error('Failed to fetch item details');
         const item = await response.json() as Item;
-        
+
         await CacheManager.cacheItem(item);
         return item;
       },
@@ -597,19 +687,20 @@ export function usePrefetchItemDetails() {
 export function usePrefetchItemMedia() {
   const queryClient = useQueryClient();
   const { selectedRegion } = useRegionStore();
-  
+  const { selectedEdition } = useEditionStore();
+
   return (itemId: number) => {
     queryClient.prefetchQuery({
       // BUG FIX: include selectedRegion in the key to match useItemMedia.
-      queryKey: [...queryKeys.itemMedia(itemId), selectedRegion],
+      queryKey: [...queryKeys.itemMedia(itemId), selectedRegion, selectedEdition],
       queryFn: async () => {
         const cached = await CacheManager.getCachedItemMedia(itemId);
         if (cached) return cached;
-        
-        const response = await fetch(`/api/blizzard/items/${itemId}/media?region=${selectedRegion}`);
+
+        const response = await fetch(`/api/blizzard/items/${itemId}/media?region=${selectedRegion}&edition=${selectedEdition}`);
         if (!response.ok) throw new Error('Failed to fetch item media');
         const media = await response.json() as ItemMedia;
-        
+
         await CacheManager.cacheItemMedia(itemId, media);
         return media;
       },

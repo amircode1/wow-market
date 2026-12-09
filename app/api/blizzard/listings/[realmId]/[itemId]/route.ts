@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getBlizzardAPI } from '@/lib/blizzard-api-helper';
+import { getBlizzardAPI, getBlizzardAPIForRegion } from '@/lib/blizzard-api-helper';
 import { getAuctionUnitPrice } from '@/lib/market-data';
+import { isValidRegion } from '@/config/blizzard';
+import { FOREVER_DEFAULT_HOUSE_ID, normalizeEdition } from '@/config/editions';
 import type { Auction } from '@/types';
 
 /**
@@ -60,12 +62,24 @@ export async function GET(
     }
 
     const { searchParams } = new URL(request.url);
+    const edition = normalizeEdition(searchParams.get('edition'));
+    const regionParam = searchParams.get('region') || 'us';
+    const region = isValidRegion(regionParam) ? regionParam : 'us';
     const source = searchParams.get('source') === 'commodities' ? 'commodities' : 'realm';
 
     const api = getBlizzardAPI(request);
 
     let auctions: Auction[] = [];
-    if (source === 'commodities') {
+    if (edition === 'forever') {
+      // Forever listings come from the selected house's two endpoints.
+      const houseId = parseInt(searchParams.get('houseId') || '', 10) || FOREVER_DEFAULT_HOUSE_ID;
+      const foreverApi = getBlizzardAPIForRegion(region, 'forever');
+      const [houseRaw, commoditiesRaw] = await Promise.all([
+        foreverApi.getForeverAuctions(houseId).catch(() => ({ auctions: [] })),
+        foreverApi.getForeverCommodities(houseId).catch(() => ({ auctions: [] })),
+      ]);
+      auctions = [...(houseRaw.auctions ?? []), ...(commoditiesRaw.auctions ?? [])];
+    } else if (source === 'commodities') {
       const response = await api.getCommodities();
       auctions = response.auctions ?? [];
     } else {
@@ -102,8 +116,9 @@ export async function GET(
     return NextResponse.json(
       {
         itemId,
+        edition,
         source,
-        realmId: source === 'realm' ? realmId : null,
+        realmId: edition === 'forever' ? null : source === 'realm' ? realmId : null,
         totalListings,
         listings: listings.slice(0, MAX_LISTINGS),
         truncated: totalListings > MAX_LISTINGS,

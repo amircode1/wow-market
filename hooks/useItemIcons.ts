@@ -1,7 +1,7 @@
 'use client';
 
 import { useQuery } from '@tanstack/react-query';
-import { useRegionStore } from '@/store';
+import { useEditionStore, useRegionStore } from '@/store';
 import { blizzardAPI } from '@/lib/blizzard-api';
 
 /**
@@ -34,6 +34,7 @@ export function useItemIcons(
   fileDataIds?: Map<number, number>
 ): Record<string, string> {
   const { selectedRegion } = useRegionStore();
+  const { selectedEdition } = useEditionStore();
 
   // The key is the sorted id list, so the same set in a different order hits
   // the same cache entry.
@@ -48,11 +49,11 @@ export function useItemIcons(
     .join(',');
 
   const query = useQuery({
-    queryKey: ['item-icons', selectedRegion, unresolvedKey],
+    queryKey: ['item-icons', selectedRegion, selectedEdition, unresolvedKey],
     queryFn: async () => {
       if (!unresolvedKey) return EMPTY_ICONS;
       const response = await fetch(
-        `/api/blizzard/items/media?ids=${encodeURIComponent(unresolvedKey)}&region=${selectedRegion}`
+        `/api/blizzard/items/media?ids=${encodeURIComponent(unresolvedKey)}&region=${selectedRegion}&edition=${selectedEdition}`
       );
       if (!response.ok) throw new Error('Failed to fetch item icons');
       const data = await response.json() as { icons: Record<string, string> };

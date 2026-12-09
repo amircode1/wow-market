@@ -1,7 +1,7 @@
 import { useQueries, useQuery } from '@tanstack/react-query';
 import { useEffect, useMemo } from 'react';
-import { useRegionStore, useRealmStore } from '@/store';
-import { useAuctionData, useCommoditiesData } from '@/hooks/useApi';
+import { useEditionStore, useRegionStore, useRealmStore } from '@/store';
+import { useAuctionData, useCommoditiesData, useForeverAuctions } from '@/hooks/useApi';
 import { useItemIcons } from '@/hooks/useItemIcons';
 import { useMarketDataCollector } from '@/hooks/useMarketDataCollector';
 import { CacheManager } from '@/lib/database';
@@ -117,17 +117,23 @@ export function useDashboardData(): DashboardData {
   const selectedRealmByRegion = useRealmStore((state) => state.selectedRealmByRegion);
   const hasHydrated = useRealmStore((state) => state.hasHydrated);
   const selectedRealmId = selectedRealmByRegion[selectedRegion];
+  const selectedEdition = useEditionStore((state) => state.selectedEdition);
+  const isForever = selectedEdition === 'forever';
 
   const auctionsQuery = useAuctionData(selectedRealmId || 0);
   const commoditiesQuery = useCommoditiesData(Boolean(selectedRealmId));
+  const foreverQuery = useForeverAuctions();
   // The route now returns per-item summaries rather than raw listings, so
-  // these aggregates are already computed server-side.
-  const summaries = auctionsQuery.data?.summaries ?? EMPTY_SUMMARIES;
+  // these aggregates are already computed server-side. In Forever mode the
+  // market is the selected house; retail uses the realm house.
+  const summaries = isForever
+    ? (foreverQuery.data?.summaries ?? EMPTY_SUMMARIES)
+    : (auctionsQuery.data?.summaries ?? EMPTY_SUMMARIES);
   const commoditySummaries = useMemo(
     () => commoditiesQuery.data?.summaries ?? EMPTY_SUMMARIES,
     [commoditiesQuery.data?.summaries]
   );
-  const hasRealm = Boolean(selectedRealmId);
+  const hasRealm = isForever ? true : Boolean(selectedRealmId);
 
   // The collector still needs raw listings to build price snapshots, so it
   // keeps using the summary's per-item totals as its input.
@@ -148,7 +154,7 @@ export function useDashboardData(): DashboardData {
     // Trade goods frequently have no realm listings, so the collector also needs
     // commodities — otherwise their price charts never get a data point.
     commodities: commoditySummaries,
-    enabled: hasRealm,
+    enabled: hasRealm && !isForever,
   });
   const lastCollectedAt = collectorState.lastCollectedAt;
 
@@ -181,7 +187,7 @@ export function useDashboardData(): DashboardData {
    * instead of skeletons, then let the network response overwrite them.
    */
   useEffect(() => {
-    if (!selectedRealmId || summaries.length === 0) return;
+    if (isForever || !selectedRealmId || summaries.length === 0) return;
     const topByVolume = [...summaries]
       .filter((summary) => summary.marketPrice > 0)
       .sort((a, b) => b.totalQuantity - a.totalQuantity)
@@ -208,12 +214,14 @@ export function useDashboardData(): DashboardData {
   const cachedSummary = useQuery({
     queryKey: ['market-summary-cache', selectedRealmId],
     queryFn: () => CacheManager.getCachedMarketSummary(selectedRealmId!),
-    enabled: hasRealm,
+    enabled: hasRealm && !isForever,
     staleTime: Infinity,
     gcTime: Infinity,
   });
 
-  const isNetworkReady = hasRealm && Boolean(auctionsQuery.data);
+  const isNetworkReady = isForever
+    ? Boolean(foreverQuery.data)
+    : hasRealm && Boolean(auctionsQuery.data);
   const displayStats =
     stats && isNetworkReady
       ? stats
@@ -300,15 +308,17 @@ export function useDashboardData(): DashboardData {
    * `lastCollectedAt` ties the recompute to an actual new collection instead.
    */
   const moversQuery = useQuery({
-    queryKey: ['market-movers', selectedRegion, selectedRealmId, lastCollectedAt],
+    queryKey: ['market-movers', selectedRegion, selectedRealmId, selectedEdition, lastCollectedAt],
     queryFn: async () => {
-      if (!selectedRealmId) return { gainers: [], losers: [], hasHistory: false };
+      if (!isForever && !selectedRealmId) return { gainers: [], losers: [], hasHistory: false };
 
       // The scope has to match the market the dashboard is showing, or a
       // realm price would be compared against a region-wide commodity price.
+      // Forever movers compare against the server-side Forever history.
+      if (isForever) return { gainers: [], losers: [], hasHistory: false };
       const scope = `${selectedRegion}:realm:${selectedRealmId}`;
       const snapshotsByItem = await CacheManager.getLatestSnapshotsByItem(
-        selectedRealmId,
+        selectedRealmId!,
         scope
       );
       let itemsWithHistory = 0;
@@ -347,7 +357,7 @@ export function useDashboardData(): DashboardData {
         hasHistory: itemsWithHistory > 0,
       };
     },
-    enabled: hasRealm && Boolean(auctionsQuery.data) && lastCollectedAt !== null,
+    enabled: !isForever && hasRealm && Boolean(auctionsQuery.data) && lastCollectedAt !== null,
     staleTime: 60 * 1000,
   });
 
@@ -363,7 +373,7 @@ export function useDashboardData(): DashboardData {
 
   const itemQueries = useQueries({
     queries: itemCandidates.map((item) => ({
-      queryKey: ['dashboard-item', selectedRegion, item.id],
+      queryKey: ['dashboard-item', selectedRegion, selectedEdition, item.id],
       queryFn: async () => {
         try {
           const cached = await CacheManager.getCachedItem(item.id);
@@ -371,7 +381,7 @@ export function useDashboardData(): DashboardData {
         } catch {
           // Continue with the network request if local cache is unavailable.
         }
-        const response = await fetch(`/api/blizzard/items/${item.id}?region=${selectedRegion}`);
+        const response = await fetch(`/api/blizzard/items/${item.id}?region=${selectedRegion}&edition=${selectedEdition}`);
         if (!response.ok) throw new Error('Failed to fetch item details');
         return response.json() as Promise<Item>;
       },
@@ -446,12 +456,20 @@ export function useDashboardData(): DashboardData {
     topLosers: withNames.topLosers,
     trending: hasRealm ? trending : EMPTY_MOVERS,
     hasHistory: moversQuery.data?.hasHistory ?? false,
-    isLoading: hasRealm && (auctionsQuery.isLoading || moversQuery.isLoading),
-    error: hasRealm ? ((auctionsQuery.error as Error | null)?.message ?? null) : null,
-    categories: hasRealm ? (auctionsQuery.data?.categories ?? EMPTY_CATEGORIES) : EMPTY_CATEGORIES,
+    isLoading: isForever
+      ? foreverQuery.isLoading
+      : hasRealm && (auctionsQuery.isLoading || moversQuery.isLoading),
+    error: isForever
+      ? ((foreverQuery.error as Error | null)?.message ?? null)
+      : hasRealm
+        ? ((auctionsQuery.error as Error | null)?.message ?? null)
+        : null,
+    categories: hasRealm
+      ? ((isForever ? foreverQuery.data?.categories : auctionsQuery.data?.categories) ?? EMPTY_CATEGORIES)
+      : EMPTY_CATEGORIES,
     mostTraded: hasRealm ? mostTraded : EMPTY_TRADED,
     mostListed: hasRealm ? mostListed : EMPTY_TRADED,
-    updatedAt: auctionsQuery.data?.generatedAt ?? null,
+    updatedAt: (isForever ? foreverQuery.data?.generatedAt : auctionsQuery.data?.generatedAt) ?? null,
     selectedRegion,
     selectedRealmByRegion,
     selectedRealmId: selectedRealmId ?? null,

@@ -19,12 +19,12 @@ const REGION_NAMES: Record<string, string> = {
   cn: 'China',
 };
 
-export function RegionSelector() {
+export function RegionSelector({ className }: { className?: string }) {
   const { selectedRegion, setRegion } = useRegionStore();
 
   return (
     <Select value={selectedRegion} onValueChange={(value) => setRegion(value as any)}>
-      <SelectTrigger className="w-[140px]">
+      <SelectTrigger className={className ?? 'w-[140px]'}>
         <Globe className="h-4 w-4 mr-2" />
         <SelectValue>
           {REGION_NAMES[selectedRegion] || selectedRegion.toUpperCase()}

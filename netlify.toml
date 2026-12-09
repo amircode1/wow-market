@@ -3,4 +3,7 @@
   publish = ".next"
 
 [build.environment]
-  NODE_VERSION = "20"
+  # Node 22 is required: `node:sqlite` (the price-history store) only exists
+  # from Node 22.5, and the item-meta seed/snapshot paths assume a modern
+  # runtime. Node 20 silently disabled the history store on Netlify.
+  NODE_VERSION = "22"

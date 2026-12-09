@@ -116,6 +116,97 @@ let dbUnavailableReason: string | null = null;
 let pruneTimer: ReturnType<typeof setTimeout> | null = null;
 
 /**
+ * Loads the SQLite built-in from `lib/sqlite-loader.cjs`.
+ *
+ * The loader is a plain `.cjs` file outside the bundle graph (see the
+ * comment in `getDatabase`), so it is read from disk and executed at
+ * runtime. The source tree ships with the deployment (Netlify runs
+ * from the project root), so `lib/sqlite-loader.cjs` is present in
+ * production too; the `.next/server` candidate covers
+ * traced/standalone outputs where the file was copied next to the
+ * server chunks. Returns null when the built-in is unavailable.
+ */
+async function loadSqliteModule(): Promise<SqliteModule | null> {
+  const candidates = [
+    path.join(process.cwd(), 'lib', 'sqlite-loader.cjs'),
+    path.join(process.cwd(), '.next', 'server', 'sqlite-loader.cjs'),
+  ];
+
+  // The loader file is read from disk and executed with `Function`
+  // under a CommonJS wrapper, in Node's real module realm. Every
+  // in-bundle way of reaching the built-ins is broken by Webpack: a
+  // dynamic `import()` of an absolute path becomes a context module
+  // that cannot reach files outside the bundle, `import('module')`
+  // returns a stub (`createRequire` is not a function), `eval('import')`
+  // fails in the CJS output, and there is no `globalThis.require`.
+  // But `fs`/`path` survive bundling, and a `Function`-constructed
+  // factory is opaque to static analysis — the loader runs unbundled
+  // with a genuine `require` (from the `module` built-in, fetched
+  // through the bundle's own external require for plain specifiers)
+  // and loads the SQLite built-in itself.
+  interface LoaderExports {
+    sqlite?: SqliteModule | null;
+    createRequire?: (base: string) => (specifier: string) => unknown;
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const code = await fs.readFile(candidate, 'utf8');
+
+      // The bundle's external require for plain built-in specifiers is
+      // genuine (Webpack leaves `module`/`vm` as externals); only the
+      // `node:` scheme and ESM `import()` are broken. Fetch the real
+      // `createRequire` through it.
+      const moduleNamespace = (await import('module')) as unknown as {
+        createRequire?: (base: string) => (specifier: string) => unknown;
+        default?: { createRequire?: (base: string) => (specifier: string) => unknown };
+      };
+      // Webpack's CJS interop wraps built-ins as `{ default: <module> }`,
+      // so `createRequire` lives on `default`, not on the namespace.
+      const createRequireFn =
+        moduleNamespace.createRequire ?? moduleNamespace.default?.createRequire;
+      let realRequire: ((specifier: string) => unknown) | null = null;
+      if (typeof createRequireFn === 'function') {
+        realRequire = createRequireFn(candidate);
+      }
+      if (!realRequire) {
+        // Fallback: the bundle's own `require` (CJS output) resolves
+        // plain built-ins. `module.require` is the same function.
+        const req = (globalThis as { require?: (s: string) => unknown }).require;
+        if (typeof req === 'function') realRequire = req;
+      }
+      if (!realRequire) continue;
+
+      const moduleObject: { exports: Record<string, unknown> } = { exports: {} };
+      const factory = new Function(
+        'exports',
+        'require',
+        'module',
+        '__filename',
+        '__dirname',
+        code
+      ) as (
+        exports: Record<string, unknown>,
+        require: (specifier: string) => unknown,
+        module: { exports: Record<string, unknown> },
+        filename: string,
+        dirname: string
+      ) => void;
+      factory(moduleObject.exports, realRequire, moduleObject, candidate, path.dirname(candidate));
+      const result = moduleObject.exports as LoaderExports;
+      if (result.sqlite?.DatabaseSync) return result.sqlite;
+      if (result.createRequire) {
+        const loaded = result.createRequire(candidate)(['node', 'sqlite'].join(':')) as SqliteModule;
+        if (loaded?.DatabaseSync) return loaded;
+      }
+    } catch {
+      // Try the next candidate location.
+    }
+  }
+  return null;
+}
+
+/**
  * Resolves the database path, creating the directory first.
  *
  * The `mkdir` has to be awaited: `DatabaseSync` opens the file
@@ -124,9 +215,12 @@ let pruneTimer: ReturnType<typeof setTimeout> | null = null;
  */
 async function resolveDatabasePath(): Promise<string | null> {
   try {
+    // `data/` is the durable home: it survives `next build` (which wipes
+    // `.next/cache`) and can be committed/mounted on a long-lived host.
+    // `WOW_MARKET_CACHE_DIR` still wins when set (e.g. a mounted volume).
     const dir =
       process.env.WOW_MARKET_CACHE_DIR ||
-      path.join(process.cwd(), '.next', 'cache', 'price-history');
+      path.join(process.cwd(), 'data', 'price-history');
     await fs.mkdir(dir, { recursive: true });
     return path.join(dir, 'history.db');
   } catch {
@@ -155,10 +249,20 @@ async function getDatabase(): Promise<SqliteDatabase | null> {
         return null;
       }
 
-      // `node:sqlite` only exists on Node 22.5+. The dynamic import keeps
-      // older runtimes working: the rejection is caught and the store simply
-      // reports "unavailable".
-      const sqlite = (await import('node:sqlite')) as unknown as SqliteModule;
+      // The SQLite built-in only exists on Node 22.5+. It is loaded from
+      // `lib/sqlite-loader.cjs`, a plain file that is never bundled:
+      // Netlify's Webpack build cannot resolve the `node:` scheme
+      // ("UnhandledSchemeError: Reading from "node:sqlite" is not handled
+      // by plugins"), its bundling plugin ignores
+      // `serverExternalPackages`, Webpack stubs the `module` built-in
+      // inside the bundle (breaking in-bundle `createRequire`), and a
+      // dynamic `import()` of an absolute path is rewritten into a
+      // context module that cannot reach files outside the bundle. The
+      // loader file sits outside the bundle graph and is executed with
+      // `vm` under Node's real module system, where `createRequire`
+      // works. A missing module yields null and the store reports
+      // "unavailable", so older runtimes keep working.
+      const sqlite = await loadSqliteModule();
       if (!sqlite?.DatabaseSync) {
         dbUnavailable = true;
         dbUnavailableReason = 'node:sqlite is not available in this Node runtime';
@@ -252,6 +356,10 @@ async function getDatabase(): Promise<SqliteDatabase | null> {
       );
       // The collector prunes by age and the stats query counts distinct items.
       database.exec('CREATE INDEX IF NOT EXISTS idx_snapshots_time ON snapshots (timestamp);');
+      // Latest-snapshot lookups filter by scope first, then item.
+      database.exec(
+        'CREATE INDEX IF NOT EXISTS idx_snapshots_scope_item_time ON snapshots (scope, item_id, timestamp);'
+      );
 
       // Mark the schema as current so the migration above is skipped next time.
       database.exec('PRAGMA user_version = 1;');
@@ -305,7 +413,18 @@ export async function pruneOldSnapshots(): Promise<number> {
     const result = database
       .prepare('DELETE FROM snapshots WHERE timestamp < ?')
       .run(cutoff);
-    return Number(result.changes ?? 0);
+    const removed = Number(result.changes ?? 0);
+    // Reclaim the freed pages so a long-lived database does not grow
+    // without bound after a prune. Cheap enough at prune cadence (6h).
+    if (removed > 0) {
+      try {
+        database.exec('VACUUM;');
+      } catch {
+        // VACUUM can fail while a reader holds the database; the next
+        // prune will retry. Never let it break the sweep.
+      }
+    }
+    return removed;
   } catch {
     return 0;
   }
@@ -559,8 +678,16 @@ function toSnapshot(row: Record<string, number | string>): PriceSnapshot {
  *
  * `us:commodities` — the region-wide trade goods house.
  * `us:realm:11`   — one realm's auction house.
+ * `us:forever:110` — one WoW Forever auction house.
  */
-export function buildScope(region: string, source: 'realm' | 'commodities', realmId?: number): string {
+export function buildScope(
+  region: string,
+  source: 'realm' | 'commodities' | 'forever',
+  realmId?: number
+): string {
+  if (source === 'forever') {
+    return `${region}:forever:${realmId ?? 110}`;
+  }
   return source === 'realm' && realmId
     ? `${region}:realm:${realmId}`
     : `${region}:commodities`;

@@ -107,11 +107,16 @@ interface CacheEntry {
   expires: number;
 }
 
-/** Per-region metadata cache. */
+/** Per-region + edition metadata cache. Retail and Forever item ids overlap
+ *  but are different items, so the edition is part of the bucket key. */
 const caches = new Map<string, Map<number, CacheEntry>>();
 
 /** The ids currently being hydrated, so two passes do not duplicate work. */
 const inFlight = new Map<string, Set<number>>();
+
+function bucketKey(region: string, edition: string): string {
+  return `${edition}|${region}`;
+}
 
 /**
  * The background hydration crawl, per region.
@@ -196,18 +201,21 @@ function restoreOnce(): Promise<void> {
   return restorePromise;
 }
 
-function cacheFor(region: string): Map<number, CacheEntry> {
-  let cache = caches.get(region);
+function cacheFor(region: string, edition = 'retail'): Map<number, CacheEntry> {
+  const key = bucketKey(region, edition);
+  let cache = caches.get(key);
   if (!cache) {
     cache = new Map();
-    // Seed a brand new region with whatever the snapshot already knows.
-    if (restoredEntries.length > 0) {
+    // Seed a brand new bucket with whatever the snapshot already knows.
+    // The seed is retail data, so it only seeds the retail buckets;
+    // Forever names come from the Forever catalogue / Wowhead fallback.
+    if (restoredEntries.length > 0 && edition === 'retail') {
       const expires = Date.now() + ITEM_TTL_MS;
       for (const meta of restoredEntries) {
         cache.set(meta.id, { meta, expires });
       }
     }
-    caches.set(region, cache);
+    caches.set(key, cache);
   }
   return cache;
 }
@@ -217,11 +225,11 @@ function cacheFor(region: string): Map<number, CacheEntry> {
  * Returns `undefined` for a miss — the caller then falls back to a
  * placeholder until the background hydration catches up.
  */
-export function getCachedItemMeta(region: string, itemId: number): ItemMeta | undefined {
-  const entry = cacheFor(region).get(itemId);
+export function getCachedItemMeta(region: string, itemId: number, edition = 'retail'): ItemMeta | undefined {
+  const entry = cacheFor(region, edition).get(itemId);
   if (!entry) return undefined;
   if (entry.expires <= Date.now()) {
-    cacheFor(region).delete(itemId);
+    cacheFor(region, edition).delete(itemId);
     return undefined;
   }
   return entry.meta;
@@ -239,9 +247,9 @@ export async function ensureMetaRestored(): Promise<void> {
 }
 
 /** The fraction of the requested ids whose metadata is already cached. */
-export function getMetaCoverage(region: string, itemIds: number[]): number {
+export function getMetaCoverage(region: string, itemIds: number[], edition = 'retail'): number {
   if (itemIds.length === 0) return 1;
-  const cache = cacheFor(region);
+  const cache = cacheFor(region, edition);
   let hits = 0;
   for (const id of itemIds) {
     const entry = cache.get(id);
@@ -260,18 +268,19 @@ export function getMetaCoverage(region: string, itemIds: number[]): number {
  */
 const iconFileIds = new Map<string, Map<number, number>>();
 
-function iconCacheFor(region: string): Map<number, number> {
-  let cache = iconFileIds.get(region);
+function iconCacheFor(region: string, edition = 'retail'): Map<number, number> {
+  const key = bucketKey(region, edition);
+  let cache = iconFileIds.get(key);
   if (!cache) {
     cache = new Map();
-    iconFileIds.set(region, cache);
+    iconFileIds.set(key, cache);
   }
   return cache;
 }
 
 /** The cached icon file id for an item, if it has been resolved. */
-export function getCachedIconFileId(region: string, itemId: number): number | undefined {
-  return iconCacheFor(region).get(itemId);
+export function getCachedIconFileId(region: string, itemId: number, edition = 'retail'): number | undefined {
+  return iconCacheFor(region, edition).get(itemId);
 }
 
 /**
@@ -282,9 +291,9 @@ export function getCachedIconFileId(region: string, itemId: number): number | un
  * per item) and they never change, so re-resolving them after every restart
  * is exactly the waste the snapshot exists to avoid.
  */
-export function cacheIconFileIds(region: string, entries: Array<{ id: number; fileDataId: number }>): void {
-  const cache = iconCacheFor(region);
-  const metaCache = cacheFor(region);
+export function cacheIconFileIds(region: string, entries: Array<{ id: number; fileDataId: number }>, edition = 'retail'): void {
+  const cache = iconCacheFor(region, edition);
+  const metaCache = cacheFor(region, edition);
   for (const entry of entries) {
     cache.set(entry.id, entry.fileDataId);
 
@@ -306,9 +315,10 @@ export function cacheIconFileIds(region: string, entries: Array<{ id: number; fi
 export async function hydrateIconFileIds(
   region: string,
   itemIds: number[],
-  fetcher: (region: string, itemId: number) => Promise<number | undefined>
+  fetcher: (region: string, itemId: number) => Promise<number | undefined>,
+  edition = 'retail'
 ): Promise<void> {
-  const cache = iconCacheFor(region);
+  const cache = iconCacheFor(region, edition);
   const pending = itemIds.filter((id) => !cache.has(id));
   if (pending.length === 0) return;
 
@@ -328,7 +338,7 @@ export async function hydrateIconFileIds(
     const resolved = results.filter((entry): entry is { id: number; fileDataId: number } =>
       entry !== null
     );
-    if (resolved.length > 0) cacheIconFileIds(region, resolved);
+    if (resolved.length > 0) cacheIconFileIds(region, resolved, edition);
   }
 }
 
@@ -374,19 +384,21 @@ function toMeta(raw: UpstreamItem): ItemMeta | undefined {
 async function fetchMetadata(
   region: string,
   itemIds: number[],
-  fetcher: (region: string, itemId: number) => Promise<UpstreamItem | undefined>
+  fetcher: (region: string, itemId: number) => Promise<UpstreamItem | undefined>,
+  edition = 'retail'
 ): Promise<void> {
-  const cache = cacheFor(region);
+  const cache = cacheFor(region, edition);
   const pending = itemIds.filter((id) => {
     const entry = cache.get(id);
     return !entry || entry.expires <= Date.now();
   });
   if (pending.length === 0) return;
 
-  let inFlightSet = inFlight.get(region);
+  const flightKey = bucketKey(region, edition);
+  let inFlightSet = inFlight.get(flightKey);
   if (!inFlightSet) {
     inFlightSet = new Set();
-    inFlight.set(region, inFlightSet);
+    inFlight.set(flightKey, inFlightSet);
   }
 
   for (let i = 0; i < pending.length; i += HYDRATE_CONCURRENCY) {
@@ -432,9 +444,10 @@ export function scheduleMetadataHydration(
   region: string,
   itemIds: number[],
   fetcher: (region: string, itemId: number) => Promise<UpstreamItem | undefined>,
-  iconFetcher?: (region: string, itemId: number) => Promise<number | undefined>
+  iconFetcher?: (region: string, itemId: number) => Promise<number | undefined>,
+  edition = 'retail'
 ): void {
-  const cache = cacheFor(region);
+  const cache = cacheFor(region, edition);
 
   // The metadata and the icon are tracked separately, because they are
   // resolved by different upstream endpoints and have different lifetimes.
@@ -448,15 +461,16 @@ export function scheduleMetadataHydration(
     return !entry || entry.expires <= Date.now();
   });
   const unknownIcons = iconFetcher
-    ? itemIds.filter((id) => !iconCacheFor(region).has(id))
+    ? itemIds.filter((id) => !iconCacheFor(region, edition).has(id))
     : [];
 
   if (unknownMeta.length === 0 && unknownIcons.length === 0) return;
 
-  let crawl = hydrateCrawls.get(region);
+  const crawlKey = bucketKey(region, edition);
+  let crawl = hydrateCrawls.get(crawlKey);
   if (!crawl) {
     crawl = { fetcher, pending: new Set(), pendingIcons: new Set(), running: false, rerun: false };
-    hydrateCrawls.set(region, crawl);
+    hydrateCrawls.set(crawlKey, crawl);
   }
   // A later call may know how to fetch items (a different client instance),
   // so the newest fetcher wins.
@@ -472,7 +486,7 @@ export function scheduleMetadataHydration(
     return;
   }
 
-  void runHydrationCrawl(region, crawl);
+  void runHydrationCrawl(region, crawl, edition);
 }
 
 /**
@@ -483,7 +497,7 @@ export function scheduleMetadataHydration(
  * there is genuinely nothing left to resolve, at which point the crawl parks
  * itself until `scheduleMetadataHydration` hands it new ids.
  */
-async function runHydrationCrawl(region: string, crawl: HydrationCrawl): Promise<void> {
+async function runHydrationCrawl(region: string, crawl: HydrationCrawl, edition = 'retail'): Promise<void> {
   crawl.running = true;
 
   try {
@@ -492,18 +506,18 @@ async function runHydrationCrawl(region: string, crawl: HydrationCrawl): Promise
       const iconBatch = takeBatch(crawl.pendingIcons);
 
       if (batch.length > 0) {
-        await fetchMetadata(region, batch, crawl.fetcher);
+        await fetchMetadata(region, batch, crawl.fetcher, edition);
       }
 
       // Resolve the icons in the same pass. The render service keys its images
       // by file id, so the summaries cannot build an icon URL without this —
       // and resolving it here costs one request per item either way.
       if (crawl.iconFetcher && iconBatch.length > 0) {
-        await hydrateIconFileIds(region, iconBatch, crawl.iconFetcher);
+        await hydrateIconFileIds(region, iconBatch, crawl.iconFetcher, edition);
       }
 
       // Persist what we have so a restart does not have to re-resolve it.
-      await persistMetaSnapshot(region);
+      await persistMetaSnapshot(region, edition);
 
       // Anything that arrived while the batch was in flight goes next.
       crawl.rerun = false;
@@ -515,10 +529,10 @@ async function runHydrationCrawl(region: string, crawl: HydrationCrawl): Promise
     if (crawl.pending.size > 0 || crawl.pendingIcons.size > 0) {
       // New ids arrived while the last batch was running; go again.
       crawl.rerun = true;
-      void runHydrationCrawl(region, crawl);
+      void runHydrationCrawl(region, crawl, edition);
     } else if (crawl.rerun) {
       crawl.rerun = false;
-      void runHydrationCrawl(region, crawl);
+      void runHydrationCrawl(region, crawl, edition);
     }
   }
 }
@@ -534,13 +548,13 @@ function takeBatch(queue: Set<number>): number[] {
   return batch;
 }
 
-/** Writes the metadata snapshot for a region. Never throws. */
-async function persistMetaSnapshot(region: string): Promise<void> {
+/** Writes the metadata snapshot for a region + edition. Never throws. */
+async function persistMetaSnapshot(region: string, edition = 'retail'): Promise<void> {
   try {
     const { scheduleMetaSnapshot } = await import('./item-meta-persistence');
     scheduleMetaSnapshot(() => {
       const all: ItemMeta[] = [];
-      for (const entry of cacheFor(region).values()) {
+      for (const entry of cacheFor(region, edition).values()) {
         if (entry.meta.name) all.push(entry.meta);
       }
       return all;
@@ -559,15 +573,16 @@ async function persistMetaSnapshot(region: string): Promise<void> {
 export async function hydrateMetadataNow(
   region: string,
   itemIds: number[],
-  fetcher: (region: string, itemId: number) => Promise<UpstreamItem | undefined>
+  fetcher: (region: string, itemId: number) => Promise<UpstreamItem | undefined>,
+  edition = 'retail'
 ): Promise<void> {
-  await fetchMetadata(region, itemIds, fetcher);
+  await fetchMetadata(region, itemIds, fetcher, edition);
 }
 
 /** Clears the cache. Exposed for tests and for a manual cache reset. */
-export function clearItemMetaCache(region?: string): void {
+export function clearItemMetaCache(region?: string, edition = 'retail'): void {
   if (region) {
-    caches.delete(region);
+    caches.delete(bucketKey(region, edition));
     return;
   }
   caches.clear();
